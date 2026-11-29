@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 FLOOD = defaultdict(lambda: deque(maxlen=50))
 ADMIN_CACHE = {}
 STAFF_CACHE = {}
-URL_RE = re.compile(r"(?i)(?:https?://|www\.|t\.me/|telegram\.me/|telegram\.dog/|@[A-Za-z0-9_]{5,})")
+URL_RE = re.compile(r"(?i)(?:\b(?:https?://|ftp://|tg://|www\.)[^\s<>]+|\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}(?::[0-9]+)?(?:/[^\s<>]*)?|\b(?:t\.me|telegram\.me|telegram\.dog)/[^\s<>]+)")
 
 async def _is_chat_admin(bot, chat_id, user_id):
     key=(int(chat_id),int(user_id))
@@ -49,8 +49,11 @@ async def _punish(bot, owner, chat_id, user, action, *, warn_cfg, reason, reply_
         return
 
     if action=="warn":
+        # Warning count has its own expiry; it is independent of the
+        # punishment duration selected for the threshold action.
+        warn_expiry = warn_cfg.get("warn_duration_seconds") or duration_seconds or None
         try:
-            count=await increment_warn(owner,chat_id,user.id,expires_seconds=duration_seconds)
+            count=await increment_warn(owner,chat_id,user.id,expires_seconds=warn_expiry)
         except TypeError:
             count=await increment_warn(owner,chat_id,user.id)
         except Exception:
@@ -71,7 +74,14 @@ async def _punish(bot, owner, chat_id, user, action, *, warn_cfg, reason, reply_
         if count < max_warns:
             return
         action=str(warn_cfg.get("action") or "mute").lower()
-        duration_seconds=int(warn_cfg.get("mute_minutes",30) or 30)*60
+        if action == "mute":
+            duration_seconds=int(warn_cfg.get("mute_duration_seconds") or int(warn_cfg.get("mute_minutes",30) or 30)*60)
+        elif action == "ban":
+            duration_seconds=int(warn_cfg.get("ban_duration_seconds") or 86400)
+        elif action == "kick":
+            duration_seconds=0
+        else:
+            duration_seconds=0
         try:
             await clear_warn(owner,chat_id,user.id)
         except Exception:
@@ -161,6 +171,12 @@ async def anti_flood_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
     m=update.effective_message
     chat=update.effective_chat
     user=update.effective_user
+    # Telegram auto-copies channel posts into the linked discussion group.
+    # Ignore only these automatic copies; ordinary forwarded channel posts
+    # must continue through the configured anti-spam rules.
+    if m and bool(getattr(m, "is_automatic_forward", False)):
+        return
+
     if not m or not chat or not user or user.is_bot or chat.type not in {"group","supergroup"}:
         return
 
@@ -239,6 +255,11 @@ async def group_manager_protection_message(update:Update, context:ContextTypes.D
     chat=update.effective_chat
     user=update.effective_user
     if not m or not chat or chat.type not in {"group","supergroup"}:
+        return
+
+    # Telegram automatically copies linked-channel posts into their discussion
+    # group. These are not user forwards and must bypass anti-spam moderation.
+    if bool(getattr(m, "is_automatic_forward", False)):
         return
 
     # Service-message cleanup is independent of user/admin/anonymous checks.
@@ -329,11 +350,20 @@ async def group_manager_protection_message(update:Update, context:ContextTypes.D
 
             action=str(bw.get("action","off") or "off").lower()
             if action != "off":
+                duration_key={"warn":"warn_duration_seconds","mute":"mute_duration_seconds","ban":"ban_duration_seconds"}.get(action)
+                default_duration={"warn":86400,"mute":1800,"ban":1800}.get(action,0)
+                rule_duration=int(bw.get(duration_key,default_duration) or default_duration) if duration_key else 0
+                # Keep the existing warning threshold/action configuration, but
+                # make the warning expiry duration specific to Banned Words.
+                rule_warn_cfg=dict(warns or {})
+                if action == "warn":
+                    rule_warn_cfg["warn_duration_seconds"]=rule_duration
                 await _punish(
                     context.bot,owner,chat.id,user,action,
-                    warn_cfg=warns,
+                    warn_cfg=rule_warn_cfg,
                     reason=f"Banned word: {hit}",
                     reply_to=None if bw.get("delete",True) else m.message_id,
+                    duration_seconds=rule_duration if action in {"mute","ban"} else None,
                 )
             return
 
@@ -341,10 +371,10 @@ async def group_manager_protection_message(update:Update, context:ContextTypes.D
     fw=spam.get("forwarding") or {}
     ftype=_forward_type(m)
     if ftype:
-        # Trusted/configured subscription channels are never punished by the
-        # forwarding anti-spam rule.
-        if ftype=="channels" and await _forward_is_connected_channel(owner, m):
-            return
+        # Manual channel forwards are subject to the configured forwarding
+        # anti-spam rule, even when the source channel is connected to this bot.
+        # Automatic discussion-group copies were exempted above via
+        # Message.is_automatic_forward.
 
         # If the original sender is a bot and that bot is an administrator of
         # this destination group, treat it as an admin exemption rather than a
@@ -358,50 +388,101 @@ async def group_manager_protection_message(update:Update, context:ContextTypes.D
         # human user who performed the forwarding.  The normal destination admin
         # exemption above already handles admins forwarding regular user-origin
         # messages.
-        if fw.get(ftype) and fw.get("action","off")!="off":
-            if fw.get("delete",False):
+        fw_action=str(fw.get("action","off") or "off").lower()
+        fw_delete=bool(fw.get("delete",False))
+        if fw.get(ftype) and (fw_delete or fw_action!="off"):
+            # Deletion and punishment are independent: OFF + Delete ON still deletes.
+            if fw_delete:
                 await _delete_ids(context.bot,chat.id,[m.message_id])
-            await _punish(
-                context.bot,owner,chat.id,user,fw.get("action"),
-                warn_cfg=warns,reason="Forwarded message",reply_to=m.message_id
-            )
+            if fw_action!="off":
+                duration_key={'warn':'warn_duration_seconds','mute':'mute_duration_seconds','ban':'ban_duration_seconds'}.get(fw_action)
+                default_duration=86400 if fw_action=='warn' else 1800
+                duration_seconds=int(fw.get(duration_key,default_duration) or default_duration) if duration_key else None
+                await _punish(
+                    context.bot,owner,chat.id,user,fw_action,
+                    warn_cfg=warns,reason="Forwarded message",
+                    reply_to=None if fw_delete else m.message_id,
+                    duration_seconds=duration_seconds,
+                )
             return
 
-    # Telegram Links: deletion and punishment are intentionally independent.
-    # "Penalty: Off" must disable only warn/mute/kick/ban; it must NOT disable
-    # link detection or "Delete Messages".  The previous action!=off guard made
-    # the UI show Deletion ON while Telegram deep-links (including ?startgroup=)
-    # were silently allowed.
+    # Telegram Links: punishment, deletion and the two detection switches
+    # are independent.  This allows delete-only, punish-only and both modes.
     tg=spam.get("telegram_links") or {}
     if text:
-        is_tg=bool(re.search(
-            r"(?i)(?:https?://)?(?:t\.me|telegram\.me|telegram\.dog)/",
+        tg_urls = re.findall(
+            r"(?i)(?:https?://)?(?:t\\.me|telegram\\.me|telegram\\.dog)/([A-Za-z0-9_+/-]+)",
+            text,
+        )
+        mentions = re.findall(r"(?<![\\w])@([A-Za-z0-9_]{5,})", text)
+        usernames = [u for u in tg_urls if re.fullmatch(r"[A-Za-z0-9_]{5,}", u)]
+        all_names = usernames + mentions
+        bot_names = [name for name in all_names if name.lower().endswith("bot")]
+        person_names = [name for name in all_names if not name.lower().endswith("bot")]
+
+        # Direct Telegram invite/deep links are covered by the core Telegram
+        # link detector. Username and bot switches additionally classify
+        # public account mentions and t.me/<username> links separately.
+        generic_tg_link = bool(re.search(
+            r"(?i)(?:https?://)?(?:t\\.me|telegram\\.me|telegram\\.dog)/",
             text,
         ))
-        if tg.get("username_antispam") and re.search(r"(?<!\w)@[A-Za-z0-9_]{5,}",text):
-            is_tg=True
-        if tg.get("bots_antispam") and re.search(r"(?i)(?:t\.me/|@)[A-Za-z0-9_]*bot\b",text):
-            is_tg=True
+        username_hit = bool(tg.get("username_antispam") and person_names)
+        bot_hit = bool(tg.get("bots_antispam") and bot_names)
+        action = str(tg.get("action", "off") or "off").lower()
+        delete = bool(tg.get("delete", False))
+        detected = generic_tg_link or username_hit or bot_hit
 
-        # Run when at least one Telegram protection action is configured.
-        # This keeps the feature dormant when everything is OFF, while allowing
-        # delete-only moderation with Penalty set to Off.
-        tg_action=str(tg.get("action","off") or "off").lower()
-        tg_delete=bool(tg.get("delete",False))
-        tg_enabled=bool(tg.get("username_antispam") or tg.get("bots_antispam") or tg_delete or tg_action!="off")
-        if tg_enabled and is_tg:
-            if tg_delete:
-                await _delete_ids(context.bot,chat.id,[m.message_id])
-            if tg_action!="off":
+        if detected and (delete or action != "off"):
+            if delete:
+                await _delete_ids(context.bot, chat.id, [m.message_id])
+            if action != "off":
+                duration_key = {
+                    "warn": "warn_duration_seconds",
+                    "mute": "mute_duration_seconds",
+                    "ban": "ban_duration_seconds",
+                }.get(action)
+                default_duration = 86400 if action == "warn" else 1800
+                duration_seconds = (
+                    int(tg.get(duration_key, default_duration) or default_duration)
+                    if duration_key else None
+                )
+                action_warns = dict(warns or {})
+                if action == "warn" and duration_seconds:
+                    action_warns["warn_duration_seconds"] = duration_seconds
                 await _punish(
-                    context.bot,owner,chat.id,user,tg_action,
-                    warn_cfg=warns,reason="Telegram link",
-                    reply_to=None if tg_delete else m.message_id,
+                    context.bot, owner, chat.id, user, action,
+                    warn_cfg=action_warns,
+                    reason="Telegram link or username",
+                    reply_to=None if delete else m.message_id,
+                    duration_seconds=duration_seconds,
                 )
             return
 
     total=spam.get("total_links") or {}
-    if total.get("action","off")!="off" and text and URL_RE.search(text):
-        if total.get("delete",False): await _delete_ids(context.bot,chat.id,[m.message_id])
-        await _punish(context.bot,owner,chat.id,user,total.get("action"),warn_cfg=warns,reason="Link",reply_to=m.message_id)
+    total_action=str(total.get("action","off") or "off").lower()
+    total_delete=bool(total.get("delete",False))
+    if text and URL_RE.search(text) and (total_action!="off" or total_delete):
+        if total_delete:
+            await _delete_ids(context.bot,chat.id,[m.message_id])
+        if total_action!="off":
+            duration_key={
+                "warn":"warn_duration_seconds",
+                "mute":"mute_duration_seconds",
+                "ban":"ban_duration_seconds",
+            }.get(total_action)
+            default_duration=86400 if total_action=="warn" else 1800
+            duration_seconds=(
+                int(total.get(duration_key,default_duration) or default_duration)
+                if duration_key else None
+            )
+            action_warns=dict(warns or {})
+            if total_action=="warn" and duration_seconds:
+                action_warns["warn_duration_seconds"]=duration_seconds
+            await _punish(
+                context.bot,owner,chat.id,user,total_action,
+                warn_cfg=action_warns,reason="Link",
+                reply_to=None if total_delete else m.message_id,
+                duration_seconds=duration_seconds,
+            )
         return
