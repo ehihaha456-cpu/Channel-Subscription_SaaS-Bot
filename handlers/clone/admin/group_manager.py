@@ -6,7 +6,7 @@ from handlers.common.feature_navigation import register_feature_origin
 from handlers.clone.group_manager_buttons import group_buttons_header, parse_group_buttons, build_group_keyboard
 from database.seller_data import get_channels
 from database.seller_bots import get_bot_by_data_owner_id
-from database.group_manager import get_group, update_welcome, list_auto_replies, save_auto_reply, list_templates, save_template, get_moderation, set_moderation_value, reset_moderation, get_auto_reply, get_template, set_moderation_values
+from database.group_manager import get_group, update_welcome, list_auto_replies, save_auto_reply, delete_auto_reply, list_templates, save_template, get_moderation, set_moderation_value, reset_moderation, get_auto_reply, get_template, set_moderation_values
 from database.group_manager_protection import get_protection, set_protection, add_banned_word, remove_banned_word, warned_list
 
 logger=logging.getLogger(__name__)
@@ -21,13 +21,31 @@ def _duration_text(seconds):
     return " ".join(parts) or "0 seconds"
 
 def _parse_duration(text):
-    text=" ".join(str(text or "").strip().casefold().split())
-    if text in {"0","remove","none","off"}: return 0
-    units={"second":1,"seconds":1,"sec":1,"secs":1,"minute":60,"minutes":60,"min":60,"mins":60,"hour":3600,"hours":3600,"hr":3600,"hrs":3600,"day":86400,"days":86400,"week":604800,"weeks":604800,"month":2592000,"months":2592000}
-    matches=re.findall(r"(\d+)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?|months?)",text)
-    if not matches: raise ValueError
-    total=sum(int(n)*units[u] for n,u in matches)
-    if total<30 or total>365*86400: raise ValueError
+    raw=" ".join(str(text or "").strip().casefold().split())
+    if raw in {"0", "remove", "none", "off"}:
+        return 0
+    aliases={
+        "s":1, "sec":1, "secs":1, "second":1, "seconds":1,
+        "m":60, "min":60, "mins":60, "minute":60, "minutes":60,
+        "h":3600, "hr":3600, "hrs":3600, "hour":3600, "hours":3600,
+        "d":86400, "day":86400, "days":86400,
+        "w":604800, "week":604800, "weeks":604800,
+        "mo":2592000, "month":2592000, "months":2592000,
+    }
+    token=re.compile(r"(\d+)\s*(months?|weeks?|days?|seconds?|secs?|minutes?|mins?|hours?|hrs?|mo|sec|s|min|m|hr|h|d|w)")
+    pos=0
+    total=0
+    found=False
+    for match in token.finditer(raw):
+        if raw[pos:match.start()].strip(" ,\t\r\n"):
+            raise ValueError
+        total += int(match.group(1))*aliases[match.group(2)]
+        found=True
+        pos=match.end()
+    if not found or raw[pos:].strip(" ,\t\r\n"):
+        raise ValueError
+    if total < 1 or total > 365*86400:
+        raise ValueError
     return total
 
 def selected(context): return int(context.user_data.get('gm_group_id') or 0)
@@ -69,8 +87,12 @@ def group_editor_keyboard(prefix: str, item: dict, *, back_callback: str):
     media_added = bool(item.get("media") or item.get("media_file_id"))
     buttons_added = bool(item.get("buttons"))
 
-    return kb([
-        [InlineKeyboardButton("🔴 Disable" if enabled else "🟢 Enable", callback_data=f"{prefix}_toggle")],
+    rows = [
+        [InlineKeyboardButton("✏️ Change Keyword", callback_data=f"{prefix}_keyword")],
+        [
+            InlineKeyboardButton("🔴 Disable" if enabled else "🟢 Enable", callback_data=f"{prefix}_toggle"),
+            InlineKeyboardButton("🗑 Remove", callback_data=f"{prefix}_remove"),
+        ],
         [
             InlineKeyboardButton("📄 Text", callback_data=f"{prefix}_text"),
             InlineKeyboardButton("👀 See", callback_data=f"{prefix}_seetext"),
@@ -85,7 +107,8 @@ def group_editor_keyboard(prefix: str, item: dict, *, back_callback: str):
         ],
         [InlineKeyboardButton("👀 Full Preview", callback_data=f"{prefix}_preview")],
         [InlineKeyboardButton("⬅ Back", callback_data=back_callback)],
-    ])
+    ]
+    return kb(rows)
 
 
 def group_editor_header(title: str, keyword: str | None, item: dict) -> str:
@@ -110,19 +133,17 @@ def group_editor_header(title: str, keyword: str | None, item: dict) -> str:
     return "\n".join(parts)
 
 async def groups_home(q,owner):
-    groups=[x for x in await get_channels(owner) if str(x.get('chat_type') or '').lower() in {'group','supergroup','channel'}]
+    groups=[x for x in await get_channels(owner) if str(x.get('chat_type') or '').lower() in {'group','supergroup'}]
     rows=[]
     for x in groups:
-        chat_type=str(x.get('chat_type') or '').lower()
-        icon='📢' if chat_type=='channel' else '👥'
-        title=str(x.get('title') or ('Channel' if icon=='📢' else 'Group'))[:35]
-        rows.append([InlineKeyboardButton(f"{icon} {title}",callback_data=f"gm_select_{x['chat_id']}")])
+        title=str(x.get('title') or 'Group')[:35]
+        rows.append([InlineKeyboardButton(f"👥 {title}",callback_data=f"gm_select_{x['chat_id']}")])
     rows.append([InlineKeyboardButton('⬅ Admin Panel',callback_data='a_home')])
-    await q.edit_message_text('🛡 GROUP MANAGER\n\nSelect a connected group/channel. Settings and messages are saved separately for each selected group/channel.',reply_markup=kb(rows))
+    await q.edit_message_text('🛡 GROUP MANAGER\n\nSelect a connected group. Settings and messages are saved separately for each selected group.',reply_markup=kb(rows))
 
 async def group_home(q,context,owner):
     gid=selected(context); groups=await get_channels(owner); ch=next((x for x in groups if int(x.get('chat_id',0))==gid),None)
-    if not ch: return await groups_home(q,owner)
+    if not ch or str(ch.get('chat_type') or '').lower() not in {'group','supergroup'}: return await groups_home(q,owner)
     await get_group(owner,gid,ch.get('title') or 'Group')
     chat_type=str(ch.get('chat_type') or '').lower()
     icon='📢' if chat_type=='channel' else '👥'
@@ -213,12 +234,11 @@ def _action_rows(prefix,current):
 async def anti_spam_page(q,owner,gid):
     p=await get_protection(owner,gid); a=p.get("anti_spam") or {}
     rows=[
-        [InlineKeyboardButton("📘 Telegram Links",callback_data="gm_as_tg")],
-        [InlineKeyboardButton("📩 Forwarding",callback_data="gm_as_fw"),InlineKeyboardButton("💭 Quote",callback_data="gm_as_quote")],
-        [InlineKeyboardButton("🔗 Total Links Block",callback_data="gm_as_total")],
+        [InlineKeyboardButton("📩 Forwarding",callback_data="gm_as_fw")],
+        [InlineKeyboardButton("📘 Telegram Links",callback_data="gm_as_tg"),InlineKeyboardButton("🔗 Total Links Block",callback_data="gm_as_total")],
         [InlineKeyboardButton("⬅ Back",callback_data="gm_group")],
     ]
-    await q.edit_message_text("📩 Anti-Spam\nIn this menu you can decide whether to protect your group from unnecessary links, forwards, and quotes.",reply_markup=kb(rows))
+    await q.edit_message_text("📩 Anti-Spam\nIn this menu you can decide whether to protect your group from unnecessary links and forwards.",reply_markup=kb(rows))
 
 async def anti_flood_page(q,owner,gid):
     p=await get_protection(owner,gid); d=p.get("anti_flood") or {}; act=d.get("action","off")
@@ -238,22 +258,32 @@ async def anti_flood_page(q,owner,gid):
     await q.edit_message_text(text,reply_markup=kb(rows)); return True
 
 async def banned_words_page(q,owner,gid):
-    p=await get_protection(owner,gid); d=p.get("banned_words") or {}; act=d.get("action","off"); words=d.get("words") or []
+    p=await get_protection(owner,gid); d=p.get("banned_words") or {}; act=str(d.get("action","off") or "off").lower(); words=d.get("words") or []
+    duration_key={"warn":"warn_duration_seconds","mute":"mute_duration_seconds","ban":"ban_duration_seconds"}.get(act)
+    defaults={"warn":86400,"mute":1800,"ban":1800}
+    duration=int(d.get(duration_key,defaults.get(act,0)) or defaults.get(act,0)) if duration_key else 0
+    penalty=act.title()+(f" {_duration_text(duration)}" if duration_key else "")
     text=(f"🚫 Banned Words\nFrom this menu you can set a punishment for users who use the words you decide to ban.\n\n"
-          f"Penalty: {act.title()}\nDeletion: {'Yes ✅' if d.get('delete',True) else 'No ❌'}")
-    rows=[
-        *_action_rows("gm_bw_action",act),
+          f"Penalty: {penalty}\nDeletion: {'Yes ✅' if d.get('delete',True) else 'No ❌'}")
+    rows=[*_action_rows("gm_bw_action",act)]
+    if act in {"warn","mute","ban"}:
+        label={"warn":"⚠️ Set warn duration","mute":"🔇 Set mute duration","ban":"🚫 Set ban duration"}[act]
+        rows.append([InlineKeyboardButton(f"{label} ({_duration_text(duration)})",callback_data=f"gm_bw_duration.{act}")])
+    rows += [
         [InlineKeyboardButton(f"🗑 Delete Messages {'✅' if d.get('delete',True) else '❌'}",callback_data="gm_bw_delete")],
+        [InlineKeyboardButton("────────────",callback_data="gm_bw_spacer")],
         [InlineKeyboardButton("➕ Add",callback_data="gm_bw_add"),InlineKeyboardButton("➖ Remove",callback_data="gm_bw_remove")],
-        [InlineKeyboardButton("🔤 List",callback_data="gm_bw_list")],
-        [InlineKeyboardButton(f"{len(words)} Banned Words",callback_data="gm_bw_list")],
+        [InlineKeyboardButton(f"{len(words)} Banned Words",callback_data="gm_bw_count")],
         [InlineKeyboardButton("⬅ Back",callback_data="gm_group")],
     ]
     await q.edit_message_text(text,reply_markup=kb(rows))
 
 async def warns_page(q,owner,gid):
-    p=await get_protection(owner,gid); d=p.get("warns") or {}; act=d.get("action","mute"); mx=int(d.get("max_warns",3) or 3)
-    text=(f"⚠️ User warnings\nThe warning system allows you to give warnings to users for incorrect behavior in the group, before actually punishing them.\n\n"
+    p=await get_protection(owner,gid); d=p.get("warns") or {}; act=str(d.get("action","mute") or "mute").lower(); mx=int(d.get("max_warns",3) or 3)
+    duration_key={"warn":"warn_duration_seconds","mute":"mute_duration_seconds","ban":"ban_duration_seconds"}.get(act)
+    defaults={"warn":86400,"mute":1800,"ban":86400}
+    current=int(d.get(duration_key,defaults.get(act,0)) or defaults.get(act,0)) if duration_key else 0
+    text=(f"⚠️ User Warnings\nThe warning system allows you to give warnings to users for incorrect behavior in the group, before actually punishing them.\n\n"
           f"Punishment: {act.title()}\nMax Warns allowed: {mx}")
     rows=[
         [InlineKeyboardButton("📄 Warned List",callback_data="gm_warns_list")],
@@ -261,10 +291,14 @@ async def warns_page(q,owner,gid):
          InlineKeyboardButton("❗ Kick"+(" ✅" if act=="kick" else ""),callback_data="gm_warns_action.kick")],
         [InlineKeyboardButton("🔇 Mute"+(" ✅" if act=="mute" else ""),callback_data="gm_warns_action.mute"),
          InlineKeyboardButton("🚫 Ban"+(" ✅" if act=="ban" else ""),callback_data="gm_warns_action.ban")],
-        [InlineKeyboardButton(f"🔇🕘 Set mute duration ({d.get('mute_minutes',30)}m)",callback_data="gm_warns_mute")],
+    ]
+    if duration_key:
+        label={"warn":"⚠️ ⏱ Set warn duration","mute":"🔇 ⏱ Set mute duration","ban":"🚫 ⏱ Set banned duration"}[act]
+        rows.append([InlineKeyboardButton(f"{label} ({_duration_text(current)})",callback_data=f"gm_warns_duration.{act}")])
+    rows.extend([
         [InlineKeyboardButton(str(n)+(" ✅" if mx==n else ""),callback_data=f"gm_warns_max.{n}") for n in (2,3,4,5,6)],
         [InlineKeyboardButton("⬅ Back",callback_data="gm_group")],
-    ]
+    ])
     await q.edit_message_text(text,reply_markup=kb(rows))
 
 async def delete_commands_page(q, settings):
@@ -306,6 +340,10 @@ async def handle(self,update,context,q,owner,staff,a,role):
         context.user_data['gm_group_id']=int(a[len('gm_select_'):]); await group_home(q,context,owner); return True
     if a=='gm_group': await group_home(q,context,owner); return True
 
+    if a=='gm_as_fw_spacer':
+        # Visual divider only; it intentionally changes no settings.
+        return True
+
     # These three editor-entry callbacks do not need a database read. Handle them
     # before get_group() so the editor opens immediately after the button tap.
     if a=='gm_welcome_text':
@@ -330,47 +368,109 @@ async def handle(self,update,context,q,owner,staff,a,role):
     if a=='gm_warns': await warns_page(q,owner,gid); return True
 
     if a=='gm_as_tg':
-        p=await get_protection(owner,gid); d=p['anti_spam']['telegram_links']; act=d.get('action','off')
-        rows=_action_rows('gm_as_tg_action',act)+[
+        p=await get_protection(owner,gid); d=p['anti_spam']['telegram_links']; act=str(d.get('action','off') or 'off').lower()
+        duration_key={'warn':'warn_duration_seconds','mute':'mute_duration_seconds','ban':'ban_duration_seconds'}.get(act)
+        default_duration=86400 if act=='warn' else 1800
+        duration=int(d.get(duration_key,default_duration) or default_duration) if duration_key else 0
+        rows=_action_rows('gm_as_tg_action',act)
+        if act in {'warn','mute','ban'}:
+            label={'warn':'⚠️ Set warn duration','mute':'🔇 Set mute duration','ban':'🚫 Set banned duration'}[act]
+            rows.append([InlineKeyboardButton(f"{label} ({_duration_text(duration)})",callback_data=f"gm_as_tg_duration.{act}")])
+        rows += [
             [InlineKeyboardButton(f"🗑 Delete Messages {'✅' if d.get('delete') else '❌'}",callback_data='gm_as_tg_delete')],
+            [InlineKeyboardButton("────────────",callback_data='gm_as_tg_spacer')],
             [InlineKeyboardButton(f"🎯 Username Antispam {'✅' if d.get('username_antispam') else '❌'}",callback_data='gm_as_tg_usernames')],
             [InlineKeyboardButton(f"🤖 Bots Antispam {'✅' if d.get('bots_antispam') else '❌'}",callback_data='gm_as_tg_bots')],
-            [InlineKeyboardButton('⬅ Back',callback_data='gm_as'),InlineKeyboardButton('☀️ Exceptions',callback_data='gm_exceptions')],
+            [InlineKeyboardButton('⬅ Back',callback_data='gm_as')],
         ]
-        await q.edit_message_text(f"📘 Telegram links\nFrom this menu you can set a punishment for users who send messages that contain Telegram links.\n\nPenalty: {act.title()}\nDeletion: {'Yes ✅' if d.get('delete') else 'No ❌'}",reply_markup=kb(rows)); return True
+        await q.edit_message_text(
+            f"📘 Telegram links\nFrom this menu you can set a punishment for users who send Telegram links, usernames or bot mentions.\n\n"
+            f"Penalty: {act.title()}\nDeletion: {'Yes ✅' if d.get('delete') else 'No ❌'}",
+            reply_markup=kb(rows)
+        ); return True
+
+    if a=='gm_as_tg_spacer':
+        return True
+
 
     if a=='gm_as_fw':
         p=await get_protection(owner,gid); d=p['anti_spam']['forwarding']
+        fw_action=str(d.get('action','off') or 'off').lower()
+        duration_key={'warn':'warn_duration_seconds','mute':'mute_duration_seconds','ban':'ban_duration_seconds'}.get(fw_action)
+        default_duration=86400 if fw_action=='warn' else 1800
+        duration=int(d.get(duration_key,default_duration) or default_duration) if duration_key else 0
         rows=[
             [InlineKeyboardButton(f"📣 Channels {'✅' if d.get('channels') else '❌'}",callback_data='gm_as_fw_toggle.channels'),InlineKeyboardButton(f"👥 Groups {'✅' if d.get('groups') else '❌'}",callback_data='gm_as_fw_toggle.groups')],
             [InlineKeyboardButton(f"👤 Users {'✅' if d.get('users') else '❌'}",callback_data='gm_as_fw_toggle.users'),InlineKeyboardButton(f"🤖 Bots {'✅' if d.get('bots') else '❌'}",callback_data='gm_as_fw_toggle.bots')],
-            *_action_rows('gm_as_fw_action',d.get('action','off')),
+            [InlineKeyboardButton("────────────",callback_data='gm_as_fw_spacer')],
+            *_action_rows('gm_as_fw_action',fw_action),
+        ]
+        if fw_action in {'warn','mute','ban'}:
+            label={'warn':'⚠️ Set warn duration','mute':'🔇 Set mute duration','ban':'🚫 Set ban duration'}[fw_action]
+            rows.append([InlineKeyboardButton(f"{label} ({_duration_text(duration)})",callback_data=f"gm_as_fw_duration.{fw_action}")])
+        rows += [
             [InlineKeyboardButton(f"🗑 Delete Messages {'✅' if d.get('delete') else '❌'}",callback_data='gm_as_fw_delete')],
-            [InlineKeyboardButton('⬅ Back',callback_data='gm_as'),InlineKeyboardButton('☀️ Exceptions',callback_data='gm_exceptions')],
+            [InlineKeyboardButton('⬅ Back',callback_data='gm_as')],
         ]
-        await q.edit_message_text("📩 Forwarding\nSelect punishment for users who forward messages in the group.",reply_markup=kb(rows)); return True
-
-    if a=='gm_as_quote':
-        p=await get_protection(owner,gid); d=p['anti_spam']['quote']
-        rows=_action_rows('gm_as_quote_action',d.get('action','off'))+[
-            [InlineKeyboardButton(f"🗑 Delete Messages {'✅' if d.get('delete') else '❌'}",callback_data='gm_as_quote_delete')],
-            [InlineKeyboardButton('⬅ Back',callback_data='gm_as'),InlineKeyboardButton('☀️ Exceptions',callback_data='gm_exceptions')],
-        ]
-        await q.edit_message_text("💭 Quote\nChoose how quoted/forwarded quote messages should be handled.",reply_markup=kb(rows)); return True
+        penalty_text = fw_action.title()
+        if fw_action in {'warn', 'mute', 'ban'}:
+            penalty_text = f"{penalty_text} {_duration_text(duration)}"
+        await q.edit_message_text(
+            "FORWARDED MESSAGE PROTECTION\n"
+            "Control how the bot handles forwarded messages in this group.\n\n"
+            f"Penalty: {penalty_text}\n"
+            f"Deletion: {'Yes ✅' if d.get('delete') else 'No ❌'}",
+            reply_markup=kb(rows)
+        ); return True
 
     if a=='gm_as_total':
-        p=await get_protection(owner,gid); d=p['anti_spam']['total_links']; act=d.get('action','off')
-        rows=_action_rows('gm_as_total_action',act)+[
+        p=await get_protection(owner,gid); d=p.get('anti_spam',{}).get('total_links') or {}; act=d.get('action','off')
+        duration_key={'warn':'warn_duration_seconds','mute':'mute_duration_seconds','ban':'ban_duration_seconds'}.get(act)
+        duration=_duration_text(d.get(duration_key, 86400 if act=='warn' else 1800)) if duration_key else ''
+        rows=_action_rows('gm_as_total_action',act)
+        if act in {'warn','mute','ban'}:
+            label={'warn':'⚠️ Set warn duration','mute':'🔇 Set mute duration','ban':'🚫 Set ban duration'}[act]
+            rows.append([InlineKeyboardButton(f'{label} ({duration})',callback_data=f'gm_as_total_duration.{act}')])
+        rows += [
             [InlineKeyboardButton(f"🗑 Delete Messages {'✅' if d.get('delete') else '❌'}",callback_data='gm_as_total_delete')],
-            [InlineKeyboardButton('⬅ Back',callback_data='gm_as'),InlineKeyboardButton('☀️ Exceptions',callback_data='gm_exceptions')],
+            [InlineKeyboardButton('⬅ Back',callback_data='gm_as')],
         ]
-        await q.edit_message_text(f"🔗 TOTAL LINKS BLOCK\nChoose the punishment for those who send any kind of link.\n\nPenalty: {act.title()}\nDeletion: {'Yes ✅' if d.get('delete') else 'No ❌'}",reply_markup=kb(rows)); return True
+        await q.edit_message_text(
+            f"🔗 TOTAL LINKS BLOCK\nChoose the punishment for those who send any kind of link.\n\nPenalty: {act.title()}\nDeletion: {'Yes ✅' if d.get('delete') else 'No ❌'}",
+            reply_markup=kb(rows)
+        ); return True
 
     if a=='gm_exceptions':
         await q.answer('Exceptions will be added in the next refinement.',show_alert=True); return True
 
     if a.startswith('gm_as_tg_action.'):
         await set_protection(owner,gid,'anti_spam.telegram_links.action',a.rsplit('.',1)[1]); return await handle(self,update,context,q,owner,staff,'gm_as_tg',role)
+    if a.startswith('gm_as_tg_duration.'):
+        kind=a.rsplit('.',1)[1]
+        if kind not in {'warn','mute','ban'}:
+            return True
+        context.user_data['gm_input']=f'as_tg_duration_{kind}'
+        p=await get_protection(owner,gid); d=p.get('anti_spam',{}).get('telegram_links',{}) or {}
+        key={'warn':'warn_duration_seconds','mute':'mute_duration_seconds','ban':'ban_duration_seconds'}[kind]
+        default=86400 if kind=='warn' else 1800
+        current=int(d.get(key,default) or default)
+        await q.edit_message_text(
+            f"Send now the duration of the chosen punishment ({kind.title()})\n\n"
+            "Minimum: 1 second\nMaximum: 365 days\n\n"
+            "Example: 3 month 2 days 12 hours 4 minutes 34 seconds\n\n"
+            f"Current duration: {_duration_text(current)}",
+            reply_markup=kb([
+                [InlineKeyboardButton('0️⃣ Remove duration',callback_data=f'gm_as_tg_remove_duration.{kind}')],
+                [InlineKeyboardButton('❌ Cancel',callback_data='gm_as_tg')],
+            ])
+        )
+        return True
+    if a.startswith('gm_as_tg_remove_duration.'):
+        kind=a.rsplit('.',1)[1]
+        key={'warn':'warn_duration_seconds','mute':'mute_duration_seconds','ban':'ban_duration_seconds'}.get(kind)
+        if key:
+            await set_protection(owner,gid,f'anti_spam.telegram_links.{key}',0)
+        return await handle(self,update,context,q,owner,staff,'gm_as_tg',role)
     if a=='gm_as_tg_delete':
         p=await get_protection(owner,gid); await set_protection(owner,gid,'anti_spam.telegram_links.delete',not p['anti_spam']['telegram_links'].get('delete')); return await handle(self,update,context,q,owner,staff,'gm_as_tg',role)
     if a=='gm_as_tg_usernames':
@@ -382,18 +482,64 @@ async def handle(self,update,context,q,owner,staff,a,role):
         key=a.rsplit('.',1)[1]; p=await get_protection(owner,gid); await set_protection(owner,gid,f'anti_spam.forwarding.{key}',not p['anti_spam']['forwarding'].get(key)); return await handle(self,update,context,q,owner,staff,'gm_as_fw',role)
     if a.startswith('gm_as_fw_action.'):
         await set_protection(owner,gid,'anti_spam.forwarding.action',a.rsplit('.',1)[1]); return await handle(self,update,context,q,owner,staff,'gm_as_fw',role)
+    if a.startswith('gm_as_fw_duration.'):
+        kind=a.rsplit('.',1)[1]
+        if kind not in {'warn','mute','ban'}:
+            return True
+        context.user_data['gm_input']=f'as_fw_duration_{kind}'
+        p=await get_protection(owner,gid); d=p.get('anti_spam',{}).get('forwarding',{}) or {}
+        key={'warn':'warn_duration_seconds','mute':'mute_duration_seconds','ban':'ban_duration_seconds'}[kind]
+        default=86400 if kind=='warn' else 1800
+        current=int(d.get(key,default) or default)
+        await q.edit_message_text(
+            f"Send now the duration of the chosen punishment ({kind.title()})\n\n"
+            "Minimum: 1 second\nMaximum: 365 days\n\n"
+            "Example: 3 month 2 days 12 hours 4 minutes 34 seconds\n\n"
+            f"Current duration: {_duration_text(current)}",
+            reply_markup=kb([
+                [InlineKeyboardButton('0️⃣ Remove duration',callback_data=f'gm_as_fw_remove_duration.{kind}')],
+                [InlineKeyboardButton('❌ Cancel',callback_data='gm_as_fw')],
+            ])
+        )
+        return True
+    if a.startswith('gm_as_fw_remove_duration.'):
+        kind=a.rsplit('.',1)[1]
+        key={'warn':'warn_duration_seconds','mute':'mute_duration_seconds','ban':'ban_duration_seconds'}.get(kind)
+        if key:
+            await set_protection(owner,gid,f'anti_spam.forwarding.{key}',0)
+        return await handle(self,update,context,q,owner,staff,'gm_as_fw',role)
     if a=='gm_as_fw_delete':
         p=await get_protection(owner,gid); await set_protection(owner,gid,'anti_spam.forwarding.delete',not p['anti_spam']['forwarding'].get('delete')); return await handle(self,update,context,q,owner,staff,'gm_as_fw',role)
 
-    if a.startswith('gm_as_quote_action.'):
-        await set_protection(owner,gid,'anti_spam.quote.action',a.rsplit('.',1)[1]); return await handle(self,update,context,q,owner,staff,'gm_as_quote',role)
-    if a=='gm_as_quote_delete':
-        p=await get_protection(owner,gid); await set_protection(owner,gid,'anti_spam.quote.delete',not p['anti_spam']['quote'].get('delete')); return await handle(self,update,context,q,owner,staff,'gm_as_quote',role)
-
     if a.startswith('gm_as_total_action.'):
         await set_protection(owner,gid,'anti_spam.total_links.action',a.rsplit('.',1)[1]); return await handle(self,update,context,q,owner,staff,'gm_as_total',role)
+    if a.startswith('gm_as_total_duration.'):
+        kind=a.rsplit('.',1)[1]
+        if kind not in {'warn','mute','ban'}: return True
+        context.user_data['gm_input']=f'as_total_duration_{kind}'
+        p=await get_protection(owner,gid); d=p.get('anti_spam',{}).get('total_links') or {}
+        key={'warn':'warn_duration_seconds','mute':'mute_duration_seconds','ban':'ban_duration_seconds'}[kind]
+        default=86400 if kind=='warn' else 1800
+        current=int(d.get(key,default) or default)
+        await q.edit_message_text(
+            f'Send now the duration of the chosen punishment ({kind.title()})\n\n'
+            'Minimum: 1 second\nMaximum: 365 days\n\n'
+            'Example: 3 month 2 days 12 hours 4 minutes 34 seconds\n\n'
+            f'Current duration: {_duration_text(current)}',
+            reply_markup=kb([
+                [InlineKeyboardButton('0️⃣ Remove duration',callback_data=f'gm_as_total_remove_duration.{kind}')],
+                [InlineKeyboardButton('❌ Cancel',callback_data='gm_as_total')],
+            ])
+        ); return True
+    if a.startswith('gm_as_total_remove_duration.'):
+        kind=a.rsplit('.',1)[1]
+        key={'warn':'warn_duration_seconds','mute':'mute_duration_seconds','ban':'ban_duration_seconds'}.get(kind)
+        if key: await set_protection(owner,gid,f'anti_spam.total_links.{key}',0)
+        return await handle(self,update,context,q,owner,staff,'gm_as_total',role)
     if a=='gm_as_total_delete':
-        p=await get_protection(owner,gid); await set_protection(owner,gid,'anti_spam.total_links.delete',not p['anti_spam']['total_links'].get('delete')); return await handle(self,update,context,q,owner,staff,'gm_as_total',role)
+        p=await get_protection(owner,gid); d=p.get('anti_spam',{}).get('total_links') or {}
+        await set_protection(owner,gid,'anti_spam.total_links.delete',not d.get('delete',False))
+        return await handle(self,update,context,q,owner,staff,'gm_as_total',role)
 
     if a.startswith('gm_af_action.'):
         await set_protection(owner,gid,'anti_flood.action',a.rsplit('.',1)[1]); return await anti_flood_page(q,owner,gid) or True
@@ -415,6 +561,35 @@ async def handle(self,update,context,q,owner,staff,a,role):
         await set_protection(owner,gid,'banned_words.action',a.rsplit('.',1)[1]); await banned_words_page(q,owner,gid); return True
     if a=='gm_bw_delete':
         p=await get_protection(owner,gid); await set_protection(owner,gid,'banned_words.delete',not p['banned_words'].get('delete')); await banned_words_page(q,owner,gid); return True
+    if a=='gm_bw_spacer' or a=='gm_bw_count':
+        await q.answer(); return True
+    if a.startswith('gm_bw_duration.'):
+        kind=a.rsplit('.',1)[1]
+        if kind not in {'warn','mute','ban'}: return True
+        context.user_data['gm_input']=f'bw_duration_{kind}'
+        p=await get_protection(owner,gid); d=p.get('banned_words') or {}
+        key={'warn':'warn_duration_seconds','mute':'mute_duration_seconds','ban':'ban_duration_seconds'}[kind]
+        defaults={'warn':86400,'mute':1800,'ban':1800}
+        current=int(d.get(key,defaults[kind]) or defaults[kind])
+        await q.edit_message_text(
+            f"Send now the duration of the chosen punishment ({kind.title()})\n\n"
+            "Minimum: 1 second\nMaximum: 365 days\n\n"
+            "Example: 3 month 2 days 12 hours 4 minutes 34 seconds\n\n"
+            f"Current duration: {_duration_text(current)}",
+            reply_markup=kb([
+                [InlineKeyboardButton('0️⃣ Remove duration',callback_data=f'gm_bw_remove_duration.{kind}')],
+                [InlineKeyboardButton('❌ Cancel',callback_data='gm_bw')],
+            ])
+        ); return True
+    if a.startswith('gm_bw_remove_duration.'):
+        kind=a.rsplit('.',1)[1]
+        key={'warn':'warn_duration_seconds','mute':'mute_duration_seconds','ban':'ban_duration_seconds'}.get(kind)
+        if not key: return True
+        defaults={'warn':86400,'mute':1800,'ban':1800}
+        await set_protection(owner,gid,f'banned_words.{key}',defaults[kind])
+        context.user_data.pop('gm_input',None)
+        return await banned_words_page(q,owner,gid)
+
     if a=='gm_bw_add':
         context.user_data['gm_input']='bw_add'; await q.edit_message_text('➕ Add Banned Word\n\nSend one word or phrase to add.',reply_markup=kb([[InlineKeyboardButton('⬅ Back',callback_data='gm_bw')]])); return True
     if a=='gm_bw_remove':
@@ -424,11 +599,37 @@ async def handle(self,update,context,q,owner,staff,a,role):
         await q.edit_message_text('🔤 Banned Words List\n\n'+body,reply_markup=kb([[InlineKeyboardButton('⬅ Back',callback_data='gm_bw')]])); return True
 
     if a.startswith('gm_warns_action.'):
-        await set_protection(owner,gid,'warns.action',a.rsplit('.',1)[1]); await warns_page(q,owner,gid); return True
+        selected_action=a.rsplit('.',1)[1]
+        await set_protection(owner,gid,'warns.action',selected_action)
+        await warns_page(q,owner,gid); return True
     if a.startswith('gm_warns_max.'):
         await set_protection(owner,gid,'warns.max_warns',int(a.rsplit('.',1)[1])); await warns_page(q,owner,gid); return True
-    if a=='gm_warns_mute':
-        context.user_data['gm_input']='warns_mute'; await q.edit_message_text('🔇 Set mute duration\n\nSend duration in minutes.\nExample: 30',reply_markup=kb([[InlineKeyboardButton('⬅ Back',callback_data='gm_warns')]])); return True
+    if a.startswith('gm_warns_duration.'):
+        kind=a.rsplit('.',1)[1]
+        key={'warn':'warn_duration_seconds','mute':'mute_duration_seconds','ban':'ban_duration_seconds'}.get(kind)
+        if not key:
+            await warns_page(q,owner,gid); return True
+        defaults={'warn':86400,'mute':1800,'ban':86400}
+        p=await get_protection(owner,gid); d=p.get('warns') or {}
+        current=int(d.get(key,defaults[kind]) or defaults[kind])
+        context.user_data['gm_input']=f'warns_duration_{kind}'
+        await q.edit_message_text(
+            f"Send now the duration of the chosen punishment ({kind.title()})\n\n"
+            f"Minimum: 1 second\nMaximum: 365 days\n\n"
+            f"Example: 3 month 2 days 12 hours 4 minutes 34 seconds\n\n"
+            f"Current duration: {_duration_text(current)}",
+            reply_markup=kb([
+                [InlineKeyboardButton('0️⃣ Remove duration',callback_data=f'gm_warns_remove_duration.{kind}')],
+                [InlineKeyboardButton('❌ Cancel',callback_data='gm_warns')],
+            ])
+        )
+        return True
+    if a.startswith('gm_warns_remove_duration.'):
+        kind=a.rsplit('.',1)[1]
+        key={'warn':'warn_duration_seconds','mute':'mute_duration_seconds','ban':'ban_duration_seconds'}.get(kind)
+        if key:
+            await set_protection(owner,gid,f'warns.{key}',0)
+        await warns_page(q,owner,gid); return True
     if a=='gm_warns_list':
         data=await warned_list(owner,gid); body='\n'.join(f'• {uid}: {count} warn(s)' for uid,count in data.items()) if data else 'No warned users.'
         await q.edit_message_text('📄 Warned List\n\n'+body,reply_markup=kb([[InlineKeyboardButton('⬅ Back',callback_data='gm_warns')]])); return True
@@ -491,11 +692,39 @@ async def handle(self,update,context,q,owner,staff,a,role):
         items=await list_auto_replies(owner,gid); rows=[[InlineKeyboardButton(f"💬 {x.get('keyword','Keyword')}",callback_data=f"gm_ar_{x['id']}")] for x in items]; rows += [[InlineKeyboardButton('➕ Add Keyword',callback_data='gm_ar_add')],[InlineKeyboardButton('⬅ Back',callback_data='gm_group')]]; await q.edit_message_text('💬 Group Auto Reply\n\nKeyword replies are saved only for this selected group.',reply_markup=kb(rows)); return True
     if a=='gm_ar_add': context.user_data['gm_input']='ar_keyword'; await q.edit_message_text('➕ Add Auto Reply\n\nSend a keyword or phrase.',reply_markup=kb([[InlineKeyboardButton('⬅ Back',callback_data='gm_auto')]])); return True
     if a.startswith('gm_ar_') and a not in {'gm_ar_add'}:
-        rest=a[len('gm_ar_'):]; parts=rest.rsplit('_',1); rid=parts[0]; action=parts[1] if len(parts)>1 and parts[1] in {'text','media','buttons','preview','toggle','rmtext','rmbuttons','seetext','seemedia','seebuttons'} else 'open'; rid=rest if action=='open' else rid
+        rest=a[len('gm_ar_'):]; parts=rest.rsplit('_',1); rid=parts[0]; action=parts[1] if len(parts)>1 and parts[1] in {'keyword','remove','text','media','buttons','preview','toggle','rmtext','rmbuttons','seetext','seemedia','seebuttons'} else 'open'; rid=rest if action=='open' else rid
         ar=await get_auto_reply(owner,gid,rid)
         if not ar: await q.answer('Auto Reply not found.',show_alert=True); return True
         if action=='open': await q.edit_message_text(group_editor_header('💬 Group Auto Reply', ar.get('keyword',''), ar), reply_markup=group_editor_keyboard(f'gm_ar_{rid}', ar, back_callback='gm_auto')); return True
-        if action=='toggle': ar['enabled']=not ar.get('enabled',True); await save_auto_reply(owner,gid,ar); q.data=f'gm_ar_{rid}'; return await handle(self,update,context,q,owner,staff,q.data,role)
+        if action=='toggle':
+            ar['enabled'] = not ar.get('enabled', True)
+            await save_auto_reply(owner, gid, ar)
+            await q.answer('Auto Reply enabled.' if ar['enabled'] else 'Auto Reply disabled.')
+            await q.edit_message_text(
+                group_editor_header('💬 Group Auto Reply', ar.get('keyword', ''), ar),
+                reply_markup=group_editor_keyboard(f'gm_ar_{rid}', ar, back_callback='gm_auto'),
+            )
+            return True
+        if action=='remove':
+            await delete_auto_reply(owner, gid, rid)
+            context.user_data.pop('gm_input', None)
+            await q.answer('Auto Reply removed.')
+            items = await list_auto_replies(owner, gid)
+            rows = [[InlineKeyboardButton(f"💬 {x.get('keyword','Keyword')}", callback_data=f"gm_ar_{x['id']}")] for x in items]
+            rows += [[InlineKeyboardButton('➕ Add Keyword', callback_data='gm_ar_add')],
+                     [InlineKeyboardButton('⬅ Back', callback_data='gm_group')]]
+            await q.edit_message_text(
+                '💬 Group Auto Reply\n\nKeyword replies are saved only for this selected group.',
+                reply_markup=kb(rows),
+            )
+            return True
+        if action=='keyword':
+            context.user_data['gm_input'] = f'ar_{rid}_keyword'
+            await q.edit_message_text(
+                '✏️ Change Auto Reply Keyword\n\nSend the new keyword or phrase.',
+                reply_markup=kb([[InlineKeyboardButton('⬅ Back', callback_data=f'gm_ar_{rid}')]]),
+            )
+            return True
         if action=='text': context.user_data['gm_input']=f'ar_{rid}_text'; await q.edit_message_text(group_text_prompt('Group Auto Reply'),reply_markup=group_input_keyboard(f'gm_ar_{rid}',remove_callback=f'gm_ar_{rid}_rmtext',remove_label='Remove message')); return True
         if action=='media': context.user_data['gm_input']=f'ar_{rid}_media'; await q.edit_message_text(editor_media_prompt('Group Auto Reply Media'),reply_markup=kb([[InlineKeyboardButton('⬅ Back',callback_data=f'gm_ar_{rid}')]])); return True
         if action=='buttons': context.user_data['gm_input']=f'ar_{rid}_buttons'; await q.edit_message_text(group_buttons_prompt(),reply_markup=group_input_keyboard(f'gm_ar_{rid}',remove_callback=f'gm_ar_{rid}_rmbuttons',remove_label='Remove Keyboard')); return True
@@ -614,20 +843,123 @@ async def handle_text(self,update,context):
         except ValueError: await update.effective_message.reply_text('❌ Send seconds from 1 to 60.'); return True
         await set_protection(owner,gid,'anti_flood.seconds',value); context.user_data.pop('gm_input',None)
         await update.effective_message.reply_text('✅ Antiflood time saved.'); return True
+    if mode.startswith('as_total_duration_'):
+        kind=mode.rsplit('_',1)[1]
+        key={'warn':'warn_duration_seconds','mute':'mute_duration_seconds','ban':'ban_duration_seconds'}.get(kind)
+        if not key:
+            context.user_data.pop('gm_input',None); return True
+        try:
+            value=_parse_duration(text)
+        except ValueError:
+            await update.effective_message.reply_text(
+                '❌ Invalid duration. Use e.g. 34 seconds 4 minutes 12 hours 2 days 3 month.'
+            )
+            return True
+        await set_protection(owner,gid,f'anti_spam.total_links.{key}',value)
+        context.user_data.pop('gm_input',None)
+        await update.effective_message.reply_text(f'✅ {kind.title()} duration saved.')
+        return True
+    if mode.startswith('as_tg_duration_'):
+        kind=mode.rsplit('_',1)[1]
+        key={'warn':'warn_duration_seconds','mute':'mute_duration_seconds','ban':'ban_duration_seconds'}.get(kind)
+        if not key:
+            context.user_data.pop('gm_input',None); return True
+        try:
+            value=_parse_duration(text)
+        except ValueError:
+            await update.effective_message.reply_text(
+                '❌ Invalid duration. Use e.g. 34 seconds 4 minutes 12 hours 2 days 3 month.'
+            )
+            return True
+        await set_protection(owner,gid,f'anti_spam.telegram_links.{key}',value)
+        context.user_data.pop('gm_input',None)
+        await update.effective_message.reply_text(f'✅ {kind.title()} duration saved.')
+        return True
+    if mode.startswith('as_fw_duration_'):
+        kind=mode.rsplit('_',1)[1]
+        key={'warn':'warn_duration_seconds','mute':'mute_duration_seconds','ban':'ban_duration_seconds'}.get(kind)
+        if not key:
+            context.user_data.pop('gm_input',None); return True
+        try:
+            value=_parse_duration(text)
+        except ValueError:
+            await update.effective_message.reply_text(
+                '❌ Invalid duration. Use e.g. 34 seconds 4 minutes 12 hours 2 days 3 month.'
+            )
+            return True
+        await set_protection(owner,gid,f'anti_spam.forwarding.{key}',value)
+        context.user_data.pop('gm_input',None)
+        await update.effective_message.reply_text(f'✅ {kind.title()} duration saved.')
+        return True
     if mode.startswith('af_duration_'):
         kind=mode.rsplit('_',1)[1]; key={'warn':'warn_duration_seconds','mute':'mute_duration_seconds','ban':'ban_duration_seconds'}[kind]
         try: value=_parse_duration(text)
-        except ValueError: await update.effective_message.reply_text('❌ Invalid duration. Use e.g. 30 minutes or 3 month 2 days 12 hours.'); return True
+        except ValueError: await update.effective_message.reply_text('❌ Invalid duration. Use e.g. 34 seconds 4 minutes 12 hours 2 days 3 month.'); return True
         await set_protection(owner,gid,f'anti_flood.{key}',value); context.user_data.pop('gm_input',None)
         await update.effective_message.reply_text(f'✅ {kind.title()} duration saved.'); return True
+    if mode.startswith('bw_duration_'):
+        kind=mode.rsplit('_',1)[1]
+        key={'warn':'warn_duration_seconds','mute':'mute_duration_seconds','ban':'ban_duration_seconds'}.get(kind)
+        if not key:
+            context.user_data.pop('gm_input',None); return True
+        try:
+            value=_parse_duration(text)
+        except ValueError:
+            await update.effective_message.reply_text('❌ Invalid duration. Use e.g. 34 seconds 4 minutes 12 hours 2 days 3 month.')
+            return True
+        await set_protection(owner,gid,f'banned_words.{key}',value)
+        context.user_data.pop('gm_input',None)
+        await update.effective_message.reply_text(f'✅ {kind.title()} duration saved.')
+        # Re-render the feature page after the duration has been saved.
+        p=await get_protection(owner,gid); d=p.get('banned_words') or {}; act=str(d.get('action','off') or 'off').lower(); words=d.get('words') or []
+        duration_key={'warn':'warn_duration_seconds','mute':'mute_duration_seconds','ban':'ban_duration_seconds'}.get(act)
+        duration=_duration_text(d.get(duration_key,{'warn':86400,'mute':1800,'ban':1800}.get(act,0))) if duration_key else ''
+        penalty=act.title()+(f' {duration}' if duration else '')
+        rows=[*_action_rows('gm_bw_action',act)]
+        if act in {'warn','mute','ban'}:
+            label={'warn':'⚠️ Set warn duration','mute':'🔇 Set mute duration','ban':'🚫 Set ban duration'}[act]
+            rows.append([InlineKeyboardButton(f'{label} ({duration})',callback_data=f'gm_bw_duration.{act}')])
+        rows += [[InlineKeyboardButton(f"🗑 Delete Messages {'✅' if d.get('delete',True) else '❌'}",callback_data='gm_bw_delete')], [InlineKeyboardButton('────────────',callback_data='gm_bw_spacer')], [InlineKeyboardButton('➕ Add',callback_data='gm_bw_add'),InlineKeyboardButton('➖ Remove',callback_data='gm_bw_remove')], [InlineKeyboardButton(f'{len(words)} Banned Words',callback_data='gm_bw_count')], [InlineKeyboardButton('⬅ Back',callback_data='gm_group')]]
+        await update.effective_message.reply_text(f"🚫 Banned Words\nFrom this menu you can set a punishment for users who use the words you decide to ban.\n\nPenalty: {penalty}\nDeletion: {'Yes ✅' if d.get('delete',True) else 'No ❌'}",reply_markup=kb(rows))
+        return True
     if mode=='bw_add':
-        await add_banned_word(owner,gid,text); context.user_data.pop('gm_input',None); await update.effective_message.reply_text('✅ Banned word added.'); return True
+        await add_banned_word(owner,gid,text); context.user_data.pop('gm_input',None)
+        await update.effective_message.reply_text('✅ Banned word added.')
+        p=await get_protection(owner,gid); d=p.get('banned_words') or {}; act=str(d.get('action','off') or 'off').lower(); words=p.get('banned_words',{}).get('words') or []
+        key={'warn':'warn_duration_seconds','mute':'mute_duration_seconds','ban':'ban_duration_seconds'}.get(act); dur=_duration_text(d.get(key,{'warn':86400,'mute':1800,'ban':1800}.get(act,0))) if key else ''
+        penalty=act.title()+(f' {dur}' if dur else '')
+        rows=[*_action_rows('gm_bw_action',act)]
+        if act in {'warn','mute','ban'}:
+            label={'warn':'⚠️ Set warn duration','mute':'🔇 Set mute duration','ban':'🚫 Set ban duration'}[act]; rows.append([InlineKeyboardButton(f'{label} ({dur})',callback_data=f'gm_bw_duration.{act}')])
+        rows += [[InlineKeyboardButton(f"🗑 Delete Messages {'✅' if d.get('delete',True) else '❌'}",callback_data='gm_bw_delete')],[InlineKeyboardButton('────────────',callback_data='gm_bw_spacer')],[InlineKeyboardButton('➕ Add',callback_data='gm_bw_add'),InlineKeyboardButton('➖ Remove',callback_data='gm_bw_remove')],[InlineKeyboardButton(f'{len(words)} Banned Words',callback_data='gm_bw_count')],[InlineKeyboardButton('⬅ Back',callback_data='gm_group')]]
+        await update.effective_message.reply_text(f"🚫 Banned Words\nFrom this menu you can set a punishment for users who use the words you decide to ban.\n\nPenalty: {penalty}\nDeletion: {'Yes ✅' if d.get('delete',True) else 'No ❌'}",reply_markup=kb(rows)); return True
     if mode=='bw_remove':
-        await remove_banned_word(owner,gid,text); context.user_data.pop('gm_input',None); await update.effective_message.reply_text('✅ Banned word removed.'); return True
-    if mode=='warns_mute':
-        try: value=max(1,min(10080,int(text)))
-        except ValueError: await update.effective_message.reply_text('❌ Send mute duration in minutes.'); return True
-        await set_protection(owner,gid,'warns.mute_minutes',value); context.user_data.pop('gm_input',None); await update.effective_message.reply_text('✅ Mute duration saved.'); return True
+        await remove_banned_word(owner,gid,text); context.user_data.pop('gm_input',None)
+        await update.effective_message.reply_text('✅ Banned word removed.')
+        p=await get_protection(owner,gid); d=p.get('banned_words') or {}; act=str(d.get('action','off') or 'off').lower(); words=d.get('words') or []
+        key={'warn':'warn_duration_seconds','mute':'mute_duration_seconds','ban':'ban_duration_seconds'}.get(act); dur=_duration_text(d.get(key,{'warn':86400,'mute':1800,'ban':1800}.get(act,0))) if key else ''
+        penalty=act.title()+(f' {dur}' if dur else '')
+        rows=[*_action_rows('gm_bw_action',act)]
+        if act in {'warn','mute','ban'}:
+            label={'warn':'⚠️ Set warn duration','mute':'🔇 Set mute duration','ban':'🚫 Set ban duration'}[act]; rows.append([InlineKeyboardButton(f'{label} ({dur})',callback_data=f'gm_bw_duration.{act}')])
+        rows += [[InlineKeyboardButton(f"🗑 Delete Messages {'✅' if d.get('delete',True) else '❌'}",callback_data='gm_bw_delete')],[InlineKeyboardButton('────────────',callback_data='gm_bw_spacer')],[InlineKeyboardButton('➕ Add',callback_data='gm_bw_add'),InlineKeyboardButton('➖ Remove',callback_data='gm_bw_remove')],[InlineKeyboardButton(f'{len(words)} Banned Words',callback_data='gm_bw_count')],[InlineKeyboardButton('⬅ Back',callback_data='gm_group')]]
+        await update.effective_message.reply_text(f"🚫 Banned Words\nFrom this menu you can set a punishment for users who use the words you decide to ban.\n\nPenalty: {penalty}\nDeletion: {'Yes ✅' if d.get('delete',True) else 'No ❌'}",reply_markup=kb(rows)); return True
+    if mode.startswith('warns_duration_'):
+        kind=mode.rsplit('_',1)[1]
+        key={'warn':'warn_duration_seconds','mute':'mute_duration_seconds','ban':'ban_duration_seconds'}.get(kind)
+        if not key:
+            context.user_data.pop('gm_input',None); return True
+        try:
+            value=_parse_duration(text)
+            if value < 1 or value > 365*86400:
+                raise ValueError("duration out of range")
+        except ValueError:
+            await update.effective_message.reply_text('❌ Invalid duration. Use e.g. 34 seconds 4 minutes 12 hours 2 days 3 month.')
+            return True
+        await set_protection(owner,gid,f'warns.{key}',value)
+        context.user_data.pop('gm_input',None)
+        await update.effective_message.reply_text(f'✅ {kind.title()} duration saved.')
+        return True
     if mode=='welcome_text': await update_welcome(owner,gid,text=text); back='gm_welcome'; msg='✅ Welcome text saved.'
     elif mode=='welcome_buttons':
         try: buttons=parse_group_buttons(text)
@@ -654,12 +986,28 @@ async def handle_text(self,update,context):
     elif mode.startswith('ar_') or mode.startswith('tpl_'):
         kind,rid,field=mode.split('_',2); item=await (get_auto_reply(owner,gid,rid) if kind=='ar' else get_template(owner,gid,rid))
         if not item: context.user_data.pop('gm_input',None); return True
-        if field=='buttons':
+        if field=='keyword':
+            if not text.strip():
+                await update.effective_message.reply_text('❌ Keyword cannot be empty.')
+                return True
+            item['keyword']=text.strip()
+        elif field=='buttons':
             try: item['buttons']=parse_group_buttons(text)
             except ValueError as e: await update.effective_message.reply_text(f'❌ {e}'); return True
         else: item['text']=text
-        if kind=='ar': await save_auto_reply(owner,gid,item); back=f'gm_ar_{rid}'
-        else: await save_template(owner,gid,item); back=f'gm_tpl_{rid}'
+        if kind=='ar':
+            await save_auto_reply(owner, gid, item)
+            if field == 'keyword':
+                context.user_data.pop('gm_input', None)
+                await update.effective_message.reply_text(
+                    group_editor_header('💬 Group Auto Reply', item.get('keyword', ''), item),
+                    reply_markup=group_editor_keyboard(f'gm_ar_{rid}', item, back_callback='gm_auto'),
+                )
+                return True
+            back=f'gm_ar_{rid}'
+        else:
+            await save_template(owner,gid,item)
+            back=f'gm_tpl_{rid}'
         msg='✅ Saved.'
     else: return False
     context.user_data.pop('gm_input',None); await update.effective_message.reply_text(msg,reply_markup=kb([[InlineKeyboardButton('⬅ Continue',callback_data=back)]])); return True
