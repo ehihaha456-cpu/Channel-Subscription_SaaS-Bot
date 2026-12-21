@@ -97,17 +97,19 @@ def _payment_header(scope: str, cfg: dict) -> str:
     gateways = cfg.get("gateways") or {}
     rz = gateways.get("razorpay") or {}
     cf = gateways.get("cashfree") or {}
+    pu = gateways.get("payu") or {}
     return (
         "🌐 Automatic Payment Gateways\n\n"
         f"{_status_icon(bool(rz.get('enabled')))} Razorpay: {'Enabled' if rz.get('enabled') else 'Disabled'} | Credentials: {'Added' if rz.get('key_id') and rz.get('key_secret') else 'Not added'}\n"
-        f"{_status_icon(bool(cf.get('enabled')))} Cashfree: {'Enabled' if cf.get('enabled') else 'Disabled'} | Credentials: {'Added' if cf.get('client_id') and cf.get('client_secret') else 'Not added'}"
+        f"{_status_icon(bool(cf.get('enabled')))} Cashfree: {'Enabled' if cf.get('enabled') else 'Disabled'} | Credentials: {'Added' if cf.get('client_id') and cf.get('client_secret') else 'Not added'}\n"
+        f"{_status_icon(bool(pu.get('enabled')))} PayU: {'Enabled' if pu.get('enabled') else 'Disabled'} | Credentials: {'Added' if pu.get('client_id') and pu.get('client_secret') and pu.get('merchant_id') else 'Not added'}"
     )
 
 
 def _home_keyboard(scope: str, cfg: dict):
     gateways = cfg.get("gateways") or {}
     rows = []
-    for name, title in (("razorpay", "Razorpay"), ("cashfree", "Cashfree")):
+    for name, title in (("razorpay", "Razorpay"), ("cashfree", "Cashfree"), ("payu", "PayU")):
         enabled = bool((gateways.get(name) or {}).get("enabled"))
         rows.append([InlineKeyboardButton(
             f"{'✅' if enabled else '❌'} {title}",
@@ -125,7 +127,7 @@ def _gateway_keyboard(scope: str, gateway: str, enabled: bool, mode: str = "live
         [InlineKeyboardButton("⛔ Disable" if enabled else "✅ Enable", callback_data=f"pgcfg_{scope}_{gateway}_toggle")],
         [InlineKeyboardButton("🔑 Set / Replace Credentials", callback_data=f"pgcfg_{scope}_{gateway}_credentials")],
     ]
-    if gateway == "cashfree":
+    if gateway in {"cashfree", "payu"}:
         selected_mode = "test" if str(mode or "live").lower() == "test" else "live"
         next_mode = "live" if selected_mode == "test" else "test"
         mode_label = "TEST / SANDBOX" if selected_mode == "test" else "LIVE"
@@ -136,7 +138,7 @@ def _gateway_keyboard(scope: str, gateway: str, enabled: bool, mode: str = "live
             [InlineKeyboardButton("🔗 Webhook Setup", callback_data=f"pgcfg_{scope}_razorpay_webhook")],
         ]
     rows += [
-        [InlineKeyboardButton("✅ Test Connection", callback_data=f"pgcfg_{scope}_{gateway}_test")],
+        [InlineKeyboardButton("🔎 Validate Settings" if gateway == "payu" else "✅ Test Connection", callback_data=f"pgcfg_{scope}_{gateway}_test")],
         [InlineKeyboardButton("⬅ Back", callback_data=f"pgcfg_{scope}_home")],
     ]
     return _kb(rows)
@@ -149,6 +151,13 @@ def _gateway_header(scope: str, gateway: str, gcfg: dict) -> str:
             f"Key Secret: {'Added' if gcfg.get('key_secret') else 'Not added'}\n"
             f"Webhook URL: {'Generated ✅' if PUBLIC_BASE_URL else 'Not available ❌'}\n"
             f"Webhook Secret: {'Added ✅' if gcfg.get('webhook_secret') else 'Not added ❌'}"
+        )
+    elif gateway == "payu":
+        credential_lines = (
+            f"Client ID: {_masked(gcfg.get('client_id'))}\n"
+            f"Client Secret: {'Added' if gcfg.get('client_secret') else 'Not added'}\n"
+            f"Merchant ID: {_masked(gcfg.get('merchant_id'))}\n"
+            f"Mode: {'TEST / SANDBOX' if str(gcfg.get('mode') or 'live').lower() == 'test' else 'LIVE'}"
         )
     else:
         credential_lines = (
@@ -167,6 +176,7 @@ def _credential_help(gateway: str) -> str:
     return {
         "razorpay": "Send in one message:\nKEY_ID | KEY_SECRET",
         "cashfree": "Send in one message:\nAPP_ID | SECRET_KEY",
+        "payu": "Send in one message:\nCLIENT_ID | CLIENT_SECRET | MERCHANT_ID\n\nUse credentials from the same PayU environment (Test or Live). The Client Secret is stored encrypted.",
     }[gateway]
 
 
@@ -247,7 +257,7 @@ async def gateway_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text(_gateway_header(scope, gateway, gcfg), reply_markup=_gateway_keyboard(scope, gateway, enable, str(gcfg.get("mode") or "live")))
         return
 
-    if suffix.startswith("mode_") and gateway == "cashfree":
+    if suffix.startswith("mode_") and gateway in {"cashfree", "payu"}:
         requested_mode = suffix.split("_", 1)[1].strip().lower()
         if requested_mode not in {"test", "live"}:
             await q.answer("Invalid mode", show_alert=True)
@@ -319,8 +329,7 @@ async def gateway_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             result = await test_gateway_connection(scope, owner_id, gateway)
             await q.edit_message_text(
                 f"✅ {gateway.title()} connection successful.\n\n"
-                f"Mode: {'TEST / SANDBOX' if result.get('mode') == 'test' else 'LIVE'}\n"
-                f"Account/API access verified.",
+                f"Mode: {'TEST / SANDBOX' if result.get('mode') == 'test' else 'LIVE'}\n" + ("PayU OAuth credentials and Payment Links API access verified." if gateway == "payu" else "Account/API access verified."),
                 reply_markup=_gateway_keyboard(scope, gateway, bool(gcfg.get("enabled")), str(gcfg.get("mode") or "live")),
             )
         except GatewayError as exc:
@@ -335,6 +344,7 @@ async def gateway_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         allowed = {
             "razorpay": {"key_id", "key_secret", "webhook_secret"},
             "cashfree": {"client_id", "client_secret"},
+            "payu": {"client_id", "client_secret", "merchant_id"},
         }
         if field not in allowed.get(gateway, set()):
             return
@@ -343,6 +353,10 @@ async def gateway_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "webhook_secret": "Razorpay Webhook Secret",
             "client_id": "Cashfree App ID / Client ID",
             "client_secret": "Cashfree Secret Key",
+            "phone": "Phone number",
+            "merchant_id": "PayU Merchant ID",
+            "client_id": "PayU Client ID",
+            "client_secret": "PayU Client Secret",
         }
         context.user_data["pgcfg_wait"] = {"scope": scope, "owner_id": owner_id, "gateway": gateway, "field": field}
         await q.edit_message_text(
@@ -375,6 +389,8 @@ async def gateway_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             payload = {"key_id": values[0], "key_secret": values[1]}
         elif gateway == "cashfree" and len(values) == 2:
             payload = {"client_id": values[0], "client_secret": values[1]}
+        elif gateway == "payu" and len(values) == 3:
+            payload = {"client_id": values[0], "client_secret": values[1], "merchant_id": values[2]}
         else:
             raise ValueError("Invalid format")
         cfg = await save_gateway_config(state["scope"], state["owner_id"], gateway, payload)
