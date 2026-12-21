@@ -9,9 +9,10 @@ async def handle(self, update, context, q, owner, staff, a, role):
         gateways = cfg.get('gateways') or {}
         rz = gateways.get('razorpay') or {}
         cf = gateways.get('cashfree') or {}
-        lines = ['🌐 Automatic Payment Gateways', '', f"{('✅' if rz.get('enabled') else '❌')} Razorpay: {('Enabled' if rz.get('enabled') else 'Disabled')} | Credentials: {('Added' if rz.get('key_id') and rz.get('key_secret') else 'Not added')}", f"{('✅' if cf.get('enabled') else '❌')} Cashfree: {('Enabled' if cf.get('enabled') else 'Disabled')} | Credentials: {('Added' if cf.get('client_id') and cf.get('client_secret') else 'Not added')}"]
+        pu = gateways.get('payu') or {}
+        lines = ['🌐 Automatic Payment Gateways', '', f"{('✅' if rz.get('enabled') else '❌')} Razorpay: {('Enabled' if rz.get('enabled') else 'Disabled')} | Credentials: {('Added' if rz.get('key_id') and rz.get('key_secret') else 'Not added')}", f"{('✅' if cf.get('enabled') else '❌')} Cashfree: {('Enabled' if cf.get('enabled') else 'Disabled')} | Credentials: {('Added' if cf.get('client_id') and cf.get('client_secret') else 'Not added')}", f"{('✅' if pu.get('enabled') else '❌')} PayU: {('Enabled' if pu.get('enabled') else 'Disabled')} | Credentials: {('Added' if pu.get('client_id') and pu.get('client_secret') and pu.get('merchant_id') else 'Not added')}"]
         rows = []
-        for gateway in ('razorpay', 'cashfree'):
+        for gateway in ('razorpay', 'cashfree', 'payu'):
             g = gateways.get(gateway, {})
             rows.append([InlineKeyboardButton(f"{('✅' if g.get('enabled') else '❌')} {gateway.title()}", callback_data=f'a_pg_view_{gateway}')])
         rows += [[InlineKeyboardButton('📜 Gateway History', callback_data='a_pg_history')], [InlineKeyboardButton('⬅ Back', callback_data='a_payment')]]
@@ -23,6 +24,11 @@ async def handle(self, update, context, q, owner, staff, a, role):
         g = (cfg.get('gateways') or {}).get(gateway, {})
         if gateway == 'razorpay':
             await q.edit_message_text(_seller_razorpay_text(g), reply_markup=_seller_razorpay_keyboard(bool(g.get('enabled')), str(g.get('checkout_mode') or 'payment_link')))
+            return True
+        if gateway == 'payu':
+            details = f"Client ID: {('Added' if g.get('client_id') else 'Not added')}\nClient Secret: {('Added' if g.get('client_secret') else 'Not added')}\nMerchant ID: {('Added' if g.get('merchant_id') else 'Not added')}\nMode: {('TEST / SANDBOX' if str(g.get('mode') or 'live').lower() == 'test' else 'LIVE')}"
+            next_mode = 'live' if str(g.get('mode') or 'live').lower() == 'test' else 'test'
+            await q.edit_message_text(f"💳 PayU\n\nStatus: {('Enabled ✅' if g.get('enabled') else 'Disabled ❌')}\n{details}", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('⛔ Disable' if g.get('enabled') else '✅ Enable', callback_data='a_pg_toggle_payu')], [InlineKeyboardButton('🧪 Switch to ' + ('LIVE' if next_mode == 'live' else 'TEST / SANDBOX'), callback_data='a_pg_mode_payu_' + next_mode)], [InlineKeyboardButton('🔑 Set / Replace Credentials', callback_data='a_pg_creds_payu')], [InlineKeyboardButton('🔎 Validate Settings', callback_data='a_pg_testconn_payu')], [InlineKeyboardButton('⬅ Back', callback_data='a_pg_home')]]))
             return True
         details = f"Client ID: {('Added' if g.get('client_id') else 'Not added')}\nClient Secret: {('Added' if g.get('client_secret') else 'Not added')}\nMode: {('TEST / SANDBOX' if str(g.get('mode') or 'live').lower() == 'test' else 'LIVE')}"
         next_mode = 'live' if str(g.get('mode') or 'live').lower() == 'test' else 'test'
@@ -45,18 +51,24 @@ async def handle(self, update, context, q, owner, staff, a, role):
             reply_markup=_seller_razorpay_keyboard(bool(g.get('enabled')), str(g.get('checkout_mode') or 'payment_link')),
         )
         return True
-    if a.startswith('a_pg_mode_cashfree_'):
+    if a.startswith('a_pg_mode_') and (a.startswith('a_pg_mode_cashfree_') or a.startswith('a_pg_mode_payu_')):
+        gateway = a.split('_')[3]
         mode = a.rsplit('_', 1)[-1].strip().lower()
         if mode not in {'test', 'live'}:
             await q.answer('Invalid mode', show_alert=True)
             return True
         try:
-            await save_gateway_config('seller', owner, 'cashfree', {'mode': mode})
+            await save_gateway_config('seller', owner, gateway, {'mode': mode})
         except Exception as exc:
             await q.answer(str(exc), show_alert=True)
             return True
         cfg = await get_gateway_config('seller', owner, decrypt=True)
-        g = (cfg.get('gateways') or {}).get('cashfree', {})
+        g = (cfg.get('gateways') or {}).get(gateway, {})
+        if gateway == 'payu':
+            details = f"Client ID: {('Added' if g.get('client_id') else 'Not added')}\nClient Secret: {('Added' if g.get('client_secret') else 'Not added')}\nMerchant ID: {('Added' if g.get('merchant_id') else 'Not added')}\nMode: {('TEST / SANDBOX' if mode == 'test' else 'LIVE')}"
+            next_mode = 'live' if mode == 'test' else 'test'
+            await q.edit_message_text(f"💳 PayU\n\nStatus: {('Enabled ✅' if g.get('enabled') else 'Disabled ❌')}\n{details}", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('⛔ Disable' if g.get('enabled') else '✅ Enable', callback_data='a_pg_toggle_payu')], [InlineKeyboardButton('🧪 Switch to ' + ('LIVE' if next_mode == 'live' else 'TEST / SANDBOX'), callback_data='a_pg_mode_payu_' + next_mode)], [InlineKeyboardButton('🔑 Set / Replace Credentials', callback_data='a_pg_creds_payu')], [InlineKeyboardButton('🔎 Validate Settings', callback_data='a_pg_testconn_payu')], [InlineKeyboardButton('⬅ Back', callback_data='a_pg_home')]]))
+            return True
         details = f"Client ID: {('Added' if g.get('client_id') else 'Not added')}\nClient Secret: {('Added' if g.get('client_secret') else 'Not added')}\nMode: {('TEST / SANDBOX' if str(g.get('mode') or 'live').lower() == 'test' else 'LIVE')}"
         next_mode = 'live' if mode == 'test' else 'test'
         await q.edit_message_text(f"💳 Cashfree\n\nStatus: {('Enabled ✅' if g.get('enabled') else 'Disabled ❌')}\n{details}", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('⛔ Disable' if g.get('enabled') else '✅ Enable', callback_data='a_pg_toggle_cashfree')], [InlineKeyboardButton('🧪 Switch to ' + ('LIVE' if next_mode == 'live' else 'TEST / SANDBOX'), callback_data='a_pg_mode_cashfree_' + next_mode)], [InlineKeyboardButton('🔑 Set / Replace Credentials', callback_data='a_pg_creds_cashfree')], [InlineKeyboardButton('✅ Test Connection', callback_data='a_pg_testconn_cashfree')], [InlineKeyboardButton('⬅ Back', callback_data='a_pg_home')]]))
@@ -116,7 +128,7 @@ async def handle(self, update, context, q, owner, staff, a, role):
         gateway = a.replace('a_pg_testconn_', '')
         try:
             await test_gateway_connection('seller', owner, gateway)
-            await q.edit_message_text(f'✅ {gateway.title()} connection successful.\n\nAPI access verified.', reply_markup=self.back(f'a_pg_view_{gateway}'))
+            await q.edit_message_text(f'✅ {gateway.title()} connection successful.\n\n' + ('PayU OAuth credentials and Payment Links API access verified.' if gateway == 'payu' else 'API access verified.'), reply_markup=self.back(f'a_pg_view_{gateway}'))
         except GatewayError as exc:
             await q.edit_message_text(f'❌ {gateway.title()} connection failed.\n\n{exc}', reply_markup=self.back(f'a_pg_view_{gateway}'))
         return True
@@ -124,7 +136,7 @@ async def handle(self, update, context, q, owner, staff, a, role):
         gateway = a.replace('a_pg_creds_', '')
         context.user_data.clear()
         context.user_data['wait_pg_credentials'] = gateway
-        help_text = {'razorpay': 'KEY_ID | KEY_SECRET', 'cashfree': 'CLIENT_ID | CLIENT_SECRET'}[gateway]
+        help_text = {'razorpay': 'KEY_ID | KEY_SECRET', 'cashfree': 'CLIENT_ID | CLIENT_SECRET', 'payu': 'CLIENT_ID | CLIENT_SECRET | MERCHANT_ID'}[gateway]
         await q.edit_message_text(f'Send credentials in one message:\n{help_text}', reply_markup=self.back(f'a_pg_view_{gateway}'))
         return True
     if a == 'a_pg_history':
