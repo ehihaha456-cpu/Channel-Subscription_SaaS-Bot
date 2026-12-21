@@ -14,14 +14,16 @@ TRANSACTIONS = "gateway_transactions"
 EVENTS = "gateway_webhook_events"
 RAZORPAY_QR_POOL = "razorpay_qr_pool"
 
-SUPPORTED_GATEWAYS = ("razorpay", "cashfree")
+SUPPORTED_GATEWAYS = ("razorpay", "cashfree", "payu")
 SECRET_FIELDS = {
     "razorpay": {"key_secret", "webhook_secret"},
     "cashfree": {"client_secret"},
+    "payu": {"client_secret"},
 }
 REQUIRED_FIELDS = {
     "razorpay": ("key_id", "key_secret", "webhook_secret"),
     "cashfree": ("client_id", "client_secret"),
+    "payu": ("client_id", "client_secret", "merchant_id"),
 }
 VALID_MODES = {"test", "live"}
 
@@ -245,6 +247,17 @@ async def update_gateway_transaction(transaction_id: str, **values) -> dict | No
         {"$set": values},
         return_document=ReturnDocument.AFTER,
     )
+
+
+async def list_pending_payu_transactions(limit: int = 100) -> list[dict]:
+    """Return PayU Payment Link transactions that still need server-side polling."""
+    safe_limit = max(1, min(int(limit), 500))
+    cursor = _transactions().find({
+        "gateway": "payu",
+        "status": {"$in": ["created", "pending", "initiated", "failed"]},
+        "gateway_payment_link_id": {"$exists": True, "$nin": [None, ""]},
+    }).sort("created_at", 1).limit(safe_limit)
+    return await cursor.to_list(length=safe_limit)
 
 
 async def get_gateway_transaction(transaction_id: str) -> dict | None:
