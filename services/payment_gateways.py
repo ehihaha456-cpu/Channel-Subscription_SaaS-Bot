@@ -25,6 +25,7 @@ from database.payment_gateways import (
     get_gateway_config,
     save_gateway_config,
     get_gateway_transaction,
+    list_pending_payu_transactions,
     get_transaction_by_gateway_order,
     mark_transaction_failed,
     mark_transaction_fulfilled,
@@ -164,6 +165,352 @@ async def _verify_cashfree_payment(
     return payment_id, {"order": order, "payment": successful}
 
 
+def _payu_base(mode: str) -> str:
+    return "https://uatoneapi.payu.in" if str(mode or "live").lower() == "test" else "https://oneapi.payu.in"
+
+
+def _payu_auth_url(mode: str) -> str:
+    return "https://uat-accounts.payu.in/oauth/token" if str(mode or "live").lower() == "test" else "https://accounts.payu.in/oauth/token"
+
+
+async def _payu_access_token(settings: dict, mode: str) -> str:
+    client_id = str(settings.get("client_id") or "").strip()
+    client_secret = str(settings.get("client_secret") or "").strip()
+    if not client_id or not client_secret:
+        raise GatewayError("PayU Client ID or Client Secret is missing")
+    status, data = await _request_with_status(
+        "POST", _payu_auth_url(mode),
+        data={
+            "grant_type": "client_credentials",
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "scope": "create_payment_links read_payment_links",
+        },
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    token = str(data.get("access_token") or "")
+    if status >= 400 or not token:
+        detail = data.get("error_description") or data.get("message") or data.get("error") or data
+        raise GatewayError(f"PayU OAuth authentication failed: {detail}")
+    return token
+
+
+async def _payu_api_request(method: str, url: str, settings: dict, mode: str, **kwargs) -> dict:
+    token = await _payu_access_token(settings, mode)
+    headers = dict(kwargs.pop("headers", {}) or {})
+    headers.update({
+        "Authorization": f"Bearer {token}",
+        "merchantId": str(settings.get("merchant_id") or "").strip(),
+        "mid": str(settings.get("merchant_id") or "").strip(),
+    })
+    status, data = await _request_with_status(method, url, headers=headers, **kwargs)
+    # PayU Payment Links commonly returns HTTP 200 even for business errors.
+    if status >= 400 or (isinstance(data, dict) and data.get("status") not in (None, 0, "0")):
+        raise GatewayError(f"PayU API error: {data.get('message') or data}")
+    return data
+
+
+async def _create_payu(tx: dict, settings: dict) -> dict:
+    """Create a PayU Payment Link using the documented OAuth2 API payload."""
+    if str(tx.get("currency") or "INR").upper() != "INR":
+        raise GatewayError("PayU Payment Links supports INR transactions in this integration")
+    if not settings.get("merchant_id"):
+        raise GatewayError("PayU Merchant ID is missing")
+
+    mode = str(settings.get("mode") or "live").lower()
+    txnid = str(tx["transaction_id"])
+    amount = float(tx.get("amount") or 0)
+    # PayU documents subAmount as a whole-INR integer. Reject fractions rather
+    # than silently collecting a different amount from the subscription price.
+    if amount <= 0 or not amount.is_integer():
+        raise GatewayError("PayU Payment Links requires a whole-rupee amount (e.g. ₹100)")
+
+    description = str(
+        (tx.get("metadata") or {}).get("description")
+        or tx.get("purpose")
+        or "Subscription"
+    )[:255]
+    # PayU requires invoiceNumber to be unique, alphanumeric and <= 25 chars.
+    # Internal transaction IDs (e.g. gtw_<uuid>) do not satisfy that contract.
+    invoice_number = "PL" + uuid4().hex[:20].upper()
+    payload = {
+        "subAmount": int(round(amount)),
+        "description": description,
+        "source": "API",
+        "invoiceNumber": invoice_number,
+        "currency": "INR",
+        "maxPaymentsAllowed": 1,
+        "isAmountFilledByCustomer": False,
+        "isPartialPaymentAllowed": False,
+        "viaEmail": False,
+        "viaSms": False,
+        "successUrl": f"{_base_url()}/payment/return/{txnid}",
+        "failureUrl": f"{_base_url()}/payment/return/{txnid}",
+        "udf": {
+            "udf1": txnid[:255],
+            "udf2": str(tx.get("scope") or "")[:255],
+            "udf3": str(tx.get("owner_id") or 0)[:255],
+        },
+    }
+    try:
+        response = await _payu_api_request(
+            "POST", f"{_payu_base(mode)}/payment-links", settings, mode,
+            json=payload, headers={"Content-Type": "application/json"},
+        )
+    except Exception:
+        # Log request diagnostics without credentials or customer secrets.
+        logger.exception(
+            "PayU payment-link creation failed transaction_id=%s invoice_number=%s mode=%s payload_keys=%s",
+            txnid, invoice_number, mode, sorted(payload.keys()),
+        )
+        raise
+
+    result = response.get("result") or {}
+    payment_url = str(result.get("paymentLink") or result.get("payment_link") or "").strip()
+    if not payment_url.startswith(("https://", "http://")):
+        raise GatewayError(
+            f"PayU did not return a valid payment link (status={response.get('status')}, "
+            f"message={response.get('message') or 'missing paymentLink'})"
+        )
+    returned_invoice = str(result.get("invoiceNumber") or invoice_number)
+    return {
+        # gateway_order_id is used by webhook lookup; keep PayU's invoice here.
+        "gateway_order_id": returned_invoice,
+        "gateway_payment_link_id": returned_invoice,
+        "checkout_url": payment_url,
+        "gateway_mode": mode,
+        "payu_payment_link_response": response,
+        "status": "pending",
+    }
+
+
+async def _payu_fetch_link(mode: str, invoice_number: str, settings: dict) -> dict:
+    """Fetch the authoritative status of one PayU Payment Link."""
+    return await _payu_api_request(
+        "GET", f"{_payu_base(mode)}/payment-links/{invoice_number}",
+        settings, mode,
+    )
+
+
+def _payu_transaction_details_url(mode: str, invoice_number: str) -> str:
+    """Build PayU transaction lookup URL with mandatory date-range parameters."""
+    ist = timezone(timedelta(hours=5, minutes=30))
+    today = datetime.now(ist).date()
+    data_from = (today - timedelta(days=365)).isoformat()
+    data_to = (today + timedelta(days=1)).isoformat()
+    # PayU Fetch Transaction Details documents dateFrom/dateTo (not dataFrom).
+    return (
+        f"{_payu_base(mode)}/payment-links/{invoice_number}/txns"
+        f"?dateFrom={data_from}&dateTo={data_to}&pageSize=50"
+    )
+
+
+def _payu_response_rows(data: dict) -> list[dict]:
+    """Normalize the different OneAPI response envelopes without assuming one schema."""
+    rows, stack, seen = [], [data], set()
+    while stack:
+        item = stack.pop()
+        if isinstance(item, list):
+            stack.extend(x for x in item if isinstance(x, (dict, list)))
+            continue
+        if not isinstance(item, dict):
+            continue
+        marker = id(item)
+        if marker in seen:
+            continue
+        seen.add(marker)
+        if any(k in item for k in ("status", "txnStatus", "paymentStatus")):
+            rows.append(item)
+        for key in ("result", "data", "transactions", "txns", "paymentDetails", "transactionDetails", "response", "payload"):
+            value = item.get(key)
+            if isinstance(value, (dict, list)):
+                stack.append(value)
+    return rows
+
+
+def _payu_paid_link_amount_matches(link_data: dict, expected_amount: Any) -> bool:
+    """A PayU API-reported paid link is authoritative only when its amount matches."""
+    result = link_data.get("result") if isinstance(link_data, dict) else None
+    if not isinstance(result, dict):
+        result = link_data if isinstance(link_data, dict) else {}
+    return any(_amount_matches(result.get(field), expected_amount) for field in (
+        "subAmount", "amount", "paidAmount", "settledAmount", "totalAmount", "invoiceAmount"
+    ))
+
+
+async def _payu_confirmed_payment(mode: str, invoice_number: str, settings: dict, expected_amount: Any) -> tuple[str, dict]:
+    """Verify paid status and exact amount using PayU's server-side APIs."""
+    link_data = await _payu_fetch_link(mode, invoice_number, settings)
+    link_result = link_data.get("result") if isinstance(link_data, dict) else None
+    if not isinstance(link_result, dict):
+        link_result = link_data if isinstance(link_data, dict) else {}
+    success_states = {"success", "successful", "paid", "captured", "completed"}
+    link_status = str(link_result.get("status") or link_result.get("paymentStatus") or "").strip().lower()
+    txn_data = await _payu_api_request(
+        "GET", _payu_transaction_details_url(mode, invoice_number), settings, mode,
+    )
+    amount_fields = ("settledAmount", "amount", "txnAmount", "transactionAmount", "paidAmount", "subAmount")
+    matching = next((row for row in _payu_response_rows(txn_data)
+        if str(row.get("status") or row.get("txnStatus") or row.get("paymentStatus") or "").strip().lower() in success_states
+        and any(_amount_matches(row.get(field), expected_amount) for field in amount_fields)
+    ), None)
+    if matching:
+        payment_id = str(matching.get("transactionId") or matching.get("mihpayid") or matching.get("paymentId") or invoice_number)
+        return payment_id, {"link": link_data, "transactions": txn_data}
+    # QR/UPI can update the authoritative link to PAID before the transaction
+    # list endpoint publishes its row. Accept only a paid link with exact amount.
+    if link_status in success_states and _payu_paid_link_amount_matches(link_data, expected_amount):
+        payment_id = str(link_result.get("transactionId") or link_result.get("mihpayid") or link_result.get("paymentId") or invoice_number)
+        logger.info("PayU paid link confirmed by API; transaction list not yet populated invoice=%s", invoice_number)
+        return payment_id, {"link": link_data, "transactions": txn_data, "verified_by": "paid_link_status_and_amount"}
+    logger.info("PayU payment not confirmed invoice=%s link_status=%s transaction_rows=%s", invoice_number, link_status, len(_payu_response_rows(txn_data)))
+    raise GatewayError("PayU has not confirmed a successful matching transaction yet")
+
+
+async def process_payu_webhook(payload: dict) -> tuple[bool, str]:
+    """Authenticate PayU Payment Links webhook and reconcile via Fetch Transactions API."""
+    # Payment Links webhooks normally carry `txnid`. Accept the documented
+    # invoice/transaction aliases as a defensive fallback, then resolve the
+    # record from our own unique transaction reference. This single endpoint
+    # can therefore serve every seller/merchant account without a seller ID
+    # in the webhook URL.
+    transaction_id = str(
+        payload.get("txnid")
+        or payload.get("transactionId")
+        or payload.get("invoiceNumber")
+        or payload.get("invoice_number")
+        or ""
+    ).strip()
+    if not transaction_id:
+        raise GatewayError("PayU webhook transaction/invoice reference is missing")
+    tx = await get_gateway_transaction(transaction_id)
+    if not tx:
+        tx = await get_transaction_by_gateway_order("payu", transaction_id)
+    if not tx or tx.get("gateway") != "payu":
+        raise GatewayError("PayU transaction not found for this webhook reference")
+    # Always use the internal ID after resolving the transaction. It is the
+    # key used by the existing idempotent fulfillment/recovery lifecycle.
+    transaction_id = str(tx.get("transaction_id") or transaction_id)
+    cfg = await get_gateway_config(tx["scope"], tx["owner_id"], decrypt=True)
+    settings = (cfg.get("gateways") or {}).get("payu") or {}
+    client_secret = str(settings.get("client_secret") or "").strip()
+    if not client_secret:
+        raise GatewayError("PayU Client Secret is missing")
+    if not _amount_matches(payload.get("amount"), tx.get("amount")):
+        raise GatewayError("PayU webhook amount mismatch")
+    reverse_parts = [
+        client_secret, str(payload.get("status") or ""),
+        "", "", "", "", "",
+        str(payload.get("udf5") or ""), str(payload.get("udf4") or ""),
+        str(payload.get("udf3") or ""), str(payload.get("udf2") or ""),
+        str(payload.get("udf1") or ""), str(payload.get("email") or ""),
+        str(payload.get("firstname") or ""), str(payload.get("productinfo") or ""),
+        str(payload.get("amount") or ""), transaction_id, str(payload.get("key") or ""),
+    ]
+    expected_hash = _sha512("|".join(reverse_parts))
+    received_hash = str(payload.get("hash") or "").strip().lower()
+    if not received_hash or not hmac.compare_digest(received_hash, expected_hash):
+        raise GatewayError("PayU webhook signature verification failed")
+    await mark_valid_webhook_received(tx["scope"], tx["owner_id"], "payu")
+    if tx.get("status") == "fulfilled":
+        return True, "already processed"
+    status_value = str(payload.get("status") or "").strip().lower()
+    event_key = f"{transaction_id}:{payload.get('mihpayid') or status_value}:{status_value}"
+    await reserve_webhook_event("payu", event_key, payload)
+    if status_value != "success":
+        # PayU sends failure events for individual checkout attempts. A link can
+        # remain active and a later UPI/QR attempt can still be successful.
+        await update_gateway_transaction(
+            transaction_id,
+            last_gateway_event=payload,
+            last_attempt_status=status_value or "pending",
+            last_attempt_failure=str(payload.get("error_Message") or payload.get("error") or "")[:500],
+            status="pending",
+        )
+        return False, "This PayU payment attempt did not succeed; link remains under reconciliation"
+
+    mode = str(tx.get("gateway_mode") or settings.get("mode") or "live").lower()
+    invoice_number = str(tx.get("gateway_payment_link_id") or transaction_id)
+    payment_id, verification = await _payu_confirmed_payment(
+        mode, invoice_number, settings, tx.get("amount"),
+    )
+    await update_gateway_transaction(transaction_id, status="paid", gateway_payment_id=payment_id, server_verification=verification, last_gateway_event=payload)
+    work = await claim_transaction_fulfillment(transaction_id)
+    if not work:
+        current = await get_gateway_transaction(transaction_id)
+        return bool(current and current.get("status") == "fulfilled"), "already processed"
+    try:
+        await fulfill_transaction(work)
+    except Exception as exc:
+        await mark_transaction_fulfillment_retry(transaction_id, str(exc))
+        raise
+    return True, "processed"
+
+
+
+
+async def verify_and_fulfill_payu_status(transaction_id: str) -> tuple[bool, str]:
+    """Verify PayU Payment Link status by server-side polling; no webhook required."""
+    tx = await get_gateway_transaction(transaction_id)
+    if not tx or tx.get("gateway") != "payu":
+        raise GatewayError("PayU transaction not found")
+    if tx.get("status") == "fulfilled":
+        return True, "already processed"
+    cfg = await get_gateway_config(tx["scope"], tx["owner_id"], decrypt=True)
+    settings = (cfg.get("gateways") or {}).get("payu") or {}
+    mode = str(tx.get("gateway_mode") or settings.get("mode") or "live").lower()
+    invoice_number = str(tx.get("gateway_payment_link_id") or transaction_id)
+    payment_id, verification = await _payu_confirmed_payment(
+        mode, invoice_number, settings, tx.get("amount"),
+    )
+    await update_gateway_transaction(transaction_id, status="paid", gateway_payment_id=payment_id, server_verification=verification)
+    work = await claim_transaction_fulfillment(transaction_id)
+    if not work:
+        current = await get_gateway_transaction(transaction_id)
+        return bool(current and current.get("status") == "fulfilled"), "already processed"
+    try:
+        await fulfill_transaction(work)
+    except Exception as exc:
+        await mark_transaction_fulfillment_retry(transaction_id, str(exc))
+        raise
+    return True, "processed"
+
+
+async def poll_payu_pending_transactions_job(batch_size: int = 100) -> int:
+    """Reconcile every unresolved PayU link, including links with failed attempts.
+
+    A failed checkout attempt is not proof that the whole payment link is unpaid:
+    a customer may complete a separate UPI/QR attempt afterwards.
+    """
+    transactions = await list_pending_payu_transactions(batch_size)
+    processed = 0
+    for tx in transactions:
+        transaction_id = str(tx.get("transaction_id") or "")
+        if not transaction_id:
+            continue
+        try:
+            verified, message = await verify_and_fulfill_payu_status(transaction_id)
+            if verified:
+                processed += 1
+            else:
+                logger.info(
+                    "PayU reconciliation still unresolved transaction_id=%s result=%s",
+                    transaction_id, str(message)[:180],
+                )
+        except Exception:
+            logger.warning(
+                "PayU background status check failed transaction_id=%s",
+                transaction_id,
+                exc_info=True,
+            )
+    if transactions:
+        logger.info(
+            "PayU background polling checked=%s fulfilled=%s",
+            len(transactions), processed,
+        )
+    return processed
+
+
 async def test_gateway_connection(scope: str, owner_id: int, gateway: str) -> dict:
     """Validate stored credentials without creating or charging a payment."""
     cfg = await get_gateway_config(scope, owner_id, decrypt=True)
@@ -182,6 +529,11 @@ async def test_gateway_connection(scope: str, owner_id: int, gateway: str) -> di
             headers={"Authorization": f"Basic {auth}"},
         )
         return {"ok": True, "gateway": gateway, "mode": mode}
+    if gateway == "payu":
+        if not settings.get("merchant_id"):
+            raise GatewayError("PayU Merchant ID is missing")
+        await _payu_access_token(settings, mode)
+        return {"ok": True, "gateway": gateway, "mode": mode, "credentials_verified": True}
     if gateway == "cashfree":
         # A missing test order should return 404 when authentication is valid.
         # Authentication failures return 401/403, so no real payment/order is created.
@@ -207,6 +559,8 @@ async def create_checkout(transaction: dict) -> dict:
         result = await _create_razorpay(transaction, settings)
     elif gateway == "cashfree":
         result = await _create_cashfree(transaction, settings)
+    elif gateway == "payu":
+        result = await _create_payu(transaction, settings)
     elif gateway == "phonepe":
         result = await _create_phonepe(transaction, settings)
     elif gateway == "paytm":
