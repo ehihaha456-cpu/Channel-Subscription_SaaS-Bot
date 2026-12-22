@@ -1,0 +1,21 @@
+MANUAL PAYMENT EDITOR UPDATE - REPLACE ONLY
+
+Base ZIP: Channel-Subscription_SaaS-Bot-main.zip uploaded on 2026-12-21.
+
+Copy the included files into the existing project, preserving their relative paths. Do not overwrite .env or database contents. Back up the project before replacing files.
+
+Updated editors:
+1. Clone Bot -> Payment Settings -> Manual Payment.
+2. Owner Dashboard -> Seller Subscription Management -> Payment Setting -> Manual Payment.
+
+Both editors show a live buyer-page preview above the editor buttons. The previous preview/prompt is deleted and a refreshed preview is sent after edits.
+
+Buttons: Enable/Disable Manual Payment; Upload/Change QR/Video + Remove; Set UPI ID + Remove; Set UPI Name + Remove; Custom Header + Remove; Back.
+
+Green ticks appear only when the corresponding media/field is configured. Remove buttons remain available.
+
+UPI display rule: both blank means both lines hidden; if either one is set, the other line displays 'Not Available'.
+
+Photo/video messages and image/video documents are supported. Each clone stores its own media/settings; owner seller-plan payment settings remain in the separate owner subscription configuration. Buyer-facing payment pages use the same UPI rule, custom header and QR/video media.
+
+Validation: compileall succeeded; AST parsing passed for all 14 changed Python files; four UPI display rule assertions passed. Full Telegram/Mongo runtime imports could not be run in this environment because python-telegram-bot, motor and pymongo are not installed. Perform a staged test before production deployment.

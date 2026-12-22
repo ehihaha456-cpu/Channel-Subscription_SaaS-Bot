@@ -1,0 +1,20 @@
+OWNER CONVERSATION MONITOR - FIRST IMPLEMENTATION
+
+1. Create a Telegram SUPERGROUP and enable Topics (forum mode).
+2. Add the MAIN BOT as administrator. Grant Manage Topics and Send Messages.
+3. Send /monitoring in the group as the configured platform Owner/Super Admin.
+4. Deploy the replacement services/conversation_monitor.py file.
+
+The monitor creates one topic per Clone Bot and mirrors seller messages plus
+clone-bot replies. Original inline keyboards are displayed on mirrored messages. It does
+not yet capture every outgoing media/edit/delete action, group/channel events
+that Telegram does not deliver to the bot, or the seller's private chats with
+the main bot. Those require additional instrumentation in the relevant main
+bot and clone-bot flows.
+
+SECURITY: Credential-like text (password, API key/secret, JWT, bot token) is
+redacted before publication. Never post raw credentials in monitoring groups.
+
+The main bot must be present in the forum group with Manage Topics and Send
+Messages permissions. Monitor publishing failures are logged and do not stop
+normal clone-bot message handling.
