@@ -59,7 +59,7 @@ from database.sellers import get_or_create_seller, get_seller
 from utils.timezone_ui import timezone_guide, timezone_keyboard, timezone_from_key, normalize_timezone
 from config import ADMIN_IDS, TELEGRAM_API_ID, TELEGRAM_API_HASH
 from database.users import get_user as get_platform_user
-from database.payment_gateways import SUPPORTED_GATEWAYS, get_gateway_config, create_gateway_transaction
+from database.payment_gateways import SUPPORTED_GATEWAYS, get_gateway_config, create_gateway_transaction, update_gateway_transaction
 from services.payment_gateways import create_checkout, GatewayError
 from utils.crypto import encrypt_secret, decrypt_secret
 from utils.manual_payment import compose_manual_payment_text
@@ -1487,15 +1487,76 @@ async def seller_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             try:
                 checkout = await create_checkout(tx)
-                text = (
-                    f"💳 {gateway.title()} Payment\n\n"
-                    f"Plan: {plan.get('name')}\nAmount: ₹{plan.get('price',0):g}\n"
-                    f"Transaction: {tx['transaction_id']}\n\n"
-                    "Payment successful hone ke baad plan automatically activate hoga."
-                )
-                rows.append([InlineKeyboardButton("💳 Pay Now", url=checkout.get("checkout_url"))])
+                if gateway == "gram":
+                    qr_url = str(checkout.get("qr_image_url") or "").strip()
+                    if not qr_url.startswith("https://gateway.anujbots.in/"):
+                        raise GatewayError("Gram QR image was not returned")
+                    valid_seconds = max(1, int(checkout.get("gram_valid_seconds") or 300))
+                    countdown = f"{valid_seconds // 60:02d}:{valid_seconds % 60:02d}"
+                    text = (
+                        f"💳 UPI PAYMENT\n\n"
+                        f"Plan: {plan.get('name')}\n"
+                        f"Amount: ₹{float(checkout.get('gram_amount') or plan.get('price', 0)):g}\n"
+                        f"Order ID: {checkout.get('gram_order_id') or tx['transaction_id']}\n\n"
+                        "📱 Scan QR to Pay\n"
+                        "Use any UPI app to scan this QR code.\n\n"
+                        f"⏳ Time remaining: {countdown}\n\n"
+                        "✅ Automatic Payment Verification\n"
+                        "Your plan activates automatically after successful payment."
+                    )
+                    rows.append([InlineKeyboardButton("⬅ Back", callback_data="seller_upgrade_plan")])
+                    try:
+                        await q.message.delete()
+                    except TelegramError:
+                        pass
+                    sent = await context.bot.send_photo(
+                        chat_id=q.message.chat_id,
+                        photo=qr_url,
+                        caption=text,
+                        reply_markup=InlineKeyboardMarkup(rows),
+                    )
+                    await update_gateway_transaction(
+                        tx["transaction_id"],
+                        payment_message_chat_id=int(sent.chat_id),
+                        payment_message_id=int(sent.message_id),
+                        payment_message_type="photo",
+                        payment_bot_id=int(context.bot.id),
+                    )
+                    return
+                else:
+                    text = (
+                        f"💳 {gateway.title()} Payment\n\n"
+                        f"Plan: {plan.get('name')}\nAmount: ₹{plan.get('price',0):g}\n"
+                        f"Transaction: {tx['transaction_id']}\n\n"
+                        "Payment successful hone ke baad plan automatically activate hoga."
+                    )
+                    rows.append([InlineKeyboardButton("💳 Pay Now", url=checkout.get("checkout_url"))])
             except GatewayError as exc:
-                text = f"❌ Gateway error: {exc}"
+                # Owner gateway failure details stay private; the seller sees
+                # only a clean unavailable state and any other configured methods.
+                try:
+                    for admin_id in ADMIN_IDS:
+                        try:
+                            await context.bot.send_message(
+                                chat_id=int(admin_id),
+                                text=(
+                                    "⚠️ Owner Payment Gateway Checkout Failed\\n\\n"
+                                    f"Gateway: {gateway.title()}\\n"
+                                    f"Plan: {plan.get('name') or 'Seller plan'}\\n"
+                                    f"Customer ID: {int(owner_id)}\\n"
+                                    f"Reason: {str(exc)[:1200]}"
+                                ),
+                            )
+                        except Exception:
+                            logger.exception("Could not notify platform admin about owner checkout failure")
+                except Exception:
+                    logger.exception("Could not dispatch owner checkout failure notification")
+                text = "⚠️ Payment Not Available"
+                for fallback_gateway in enabled_gateways[1:]:
+                    rows.append([InlineKeyboardButton(
+                        f"💳 {fallback_gateway.title()}",
+                        callback_data=f"pgsp_{fallback_gateway}_{request_type}_{plan_id}",
+                    )])
 
         if stars_enabled and stars_price > 0:
             rows.append([InlineKeyboardButton(
