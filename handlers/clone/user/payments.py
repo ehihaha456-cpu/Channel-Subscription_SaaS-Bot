@@ -11,6 +11,7 @@ from handlers.common.feature_navigation import feature_back_callback
 from database.seller_subscriptions import save_pending_limit_selection
 import io
 import time
+from datetime import datetime, timezone
 import qrcode
 from utils.manual_payment import compose_manual_payment_text
 
@@ -21,6 +22,23 @@ def _business_send_kwargs(query):
     connection_id = getattr(message, "business_connection_id", None)
     return {"business_connection_id": str(connection_id)} if connection_id else {}
 
+
+
+async def _notify_seller_gateway_failure(bot, owner_id: int, gateway: str, reason: str, plan: dict, payer_id: int):
+    """Send the technical checkout failure privately to this clone's seller only."""
+    try:
+        await bot.send_message(
+            chat_id=int(owner_id),
+            text=(
+                "⚠️ Payment Gateway Checkout Failed\n\n"
+                f"Gateway: {gateway.title()}\n"
+                f"Plan: {str(plan.get('name') or 'Plan')}\n"
+                f"Customer ID: {int(payer_id)}\n"
+                f"Reason: {str(reason)[:1200]}"
+            ),
+        )
+    except Exception:
+        logger.exception("Could not notify seller about gateway checkout failure owner_id=%s gateway=%s", owner_id, gateway)
 
 def _razorpay_qr_photo(checkout: dict):
     """Build the QR locally from Razorpay's returned UPI URI; no image download."""
@@ -121,7 +139,7 @@ async def handle(self, update, context, q, owner, action):
         )
         qr_file_id = str((qr_media or {}).get("file_id") or "")
         qr_media_type = str((qr_media or {}).get("media_type") or "photo")
-        gateways = gateway_cfg.get('gateways') or {}
+        gateways = dict(gateway_cfg.get('gateways') or {})
         razorpay_settings = gateways.get('razorpay') or {}
         if (razorpay_settings.get('enabled') and
                 str(razorpay_settings.get('checkout_mode') or 'payment_link').lower() == 'upi_qr' and
@@ -194,7 +212,7 @@ async def handle(self, update, context, q, owner, action):
                     text = (
                         f"💳 Razorpay UPI Payment\n\n"
                         f"Plan: {plan['name']}\n"
-                        f"Amount: {format_currency(currency, plan['price'])}\n"
+                        f"Amount: ₹{float(checkout.get('gram_amount') or plan['price']):g}\n"
                         f"Transaction: {tx['transaction_id']}\n\n"
                         f"📱 Scan this QR with any UPI app.\n"
                         f"⏳ QR is valid for {remaining} minutes.\n"
@@ -228,6 +246,39 @@ async def handle(self, update, context, q, owner, action):
                     )
                     return True
 
+                if gateway == 'gram':
+                    qr_url = str(checkout.get('qr_image_url') or '')
+                    if not qr_url:
+                        raise GatewayError('Gram QR image was not returned')
+                    remaining = max(0, int(checkout.get('gram_valid_seconds') or 300))
+                    countdown = f"{remaining // 60:02d}:{remaining % 60:02d}"
+                    qr_text = (
+                        f"💳 UPI PAYMENT\n\nPlan: {plan['name']}\n"
+                        f"Amount: ₹{float(checkout.get('gram_amount') or plan['price']):g}\n"
+                        f"Order ID: {checkout.get('gram_order_id') or tx['transaction_id']}\n\n"
+                        "📱 Scan QR to Pay\n"
+                        "Use any UPI app to scan this QR code.\n\n"
+                        f"⏳ Time remaining: {countdown}\n\n"
+                        "✅ Automatic Payment Verification\n"
+                        "Your plan activates automatically after successful payment."
+                    )
+                    try:
+                        await q.message.delete()
+                    except TelegramError:
+                        pass
+                    gram_rows = [[InlineKeyboardButton('⬅ Back', callback_data='c_payment_back')]]
+                    sent = await context.bot.send_photo(
+                        chat_id=q.message.chat_id, photo=qr_url, caption=qr_text,
+                        reply_markup=InlineKeyboardMarkup(gram_rows),
+                        **_business_send_kwargs(q),
+                    )
+                    await update_gateway_transaction(
+                        tx['transaction_id'], payment_message_chat_id=int(sent.chat_id),
+                        payment_message_id=int(sent.message_id), payment_message_type='photo',
+                        gram_screen_created_at=datetime.now(timezone.utc),
+                    )
+                    return True
+
                 text = (
                     f"💳 {gateway.title()} Payment\n\n"
                     f"Plan: {plan['name']}\n"
@@ -237,7 +288,15 @@ async def handle(self, update, context, q, owner, action):
                 )
                 rows.append([InlineKeyboardButton('💳 Pay Now', url=checkout.get('checkout_url'))])
             except GatewayError as exc:
-                text = f'❌ Gateway error: {exc}'
+                await _notify_seller_gateway_failure(
+                    context.bot, owner, gateway, str(exc), plan, int(q.from_user.id)
+                )
+                text = "⚠️ Payment Not Available"
+                for fallback_gateway in enabled[1:]:
+                    rows.append([InlineKeyboardButton(
+                        f"💳 {fallback_gateway.title()}",
+                        callback_data=f"c_pg_{fallback_gateway}_{plan['plan_id']}",
+                    )])
         stars_price = int(plan.get('stars_price', 0) or 0)
         if stars_enabled and stars_price > 0:
             rows.append([InlineKeyboardButton(
@@ -464,6 +523,38 @@ async def handle(self, update, context, q, owner, action):
                     checkout = await _claim_precreated_razorpay_qr(tx, plan, owner, currency)
             if checkout is None:
                 checkout = await create_checkout(tx)
+            if gateway == 'gram':
+                qr_url = str(checkout.get('qr_image_url') or '')
+                if not qr_url:
+                    raise GatewayError('Gram QR image was not returned')
+                remaining = max(0, int(checkout.get('gram_valid_seconds') or 300))
+                countdown = f"{remaining // 60:02d}:{remaining % 60:02d}"
+                text = (
+                    f"💳 UPI PAYMENT\n\nPlan: {plan['name']}\n"
+                    f"Amount: {format_currency(currency, float(checkout.get('gram_amount') or plan['price']))}\n"
+                    f"Order ID: {checkout.get('gram_order_id') or tx['transaction_id']}\n\n"
+                    "📱 Scan QR to Pay\n"
+                    "Use any UPI app to scan this QR code.\n\n"
+                    f"⏳ Time remaining: {countdown}\n\n"
+                    "✅ Automatic Payment Verification\n"
+                    "Your plan activates automatically after successful payment."
+                )
+                try:
+                    await q.message.delete()
+                except TelegramError:
+                    pass
+                gram_rows = [[InlineKeyboardButton('⬅ Back', callback_data='c_payment_back')]]
+                sent = await context.bot.send_photo(
+                    chat_id=q.message.chat_id, photo=qr_url, caption=text,
+                    reply_markup=InlineKeyboardMarkup(gram_rows),
+                    **_business_send_kwargs(q),
+                )
+                await update_gateway_transaction(
+                    tx['transaction_id'], payment_message_chat_id=int(sent.chat_id),
+                    payment_message_id=int(sent.message_id), payment_message_type='photo',
+                    gram_screen_created_at=datetime.now(timezone.utc),
+                )
+                return True
             if gateway == 'razorpay' and checkout.get('checkout_mode') == 'upi_qr':
                 image = None
                 image_url = str(checkout.get('qr_image_url') or checkout.get('checkout_url') or '')
@@ -513,7 +604,24 @@ async def handle(self, update, context, q, owner, action):
                 payment_message_id=int(q.message.message_id), payment_message_type='text',
             )
         except GatewayError as exc:
-            await self.safe_query_message(q, f'❌ Gateway error: {exc}', back_keyboard)
+            await _notify_seller_gateway_failure(
+                context.bot, owner, gateway, str(exc), plan, int(q.from_user.id)
+            )
+            gateway_cfg = await get_gateway_config('seller', owner, decrypt=False)
+            configured = dict(gateway_cfg.get('gateways') or {})
+            fallback_rows = [
+                [InlineKeyboardButton(
+                    f"💳 {candidate.title()}",
+                    callback_data=f"c_pg_{candidate}_{plan_id}",
+                )]
+                for candidate in SUPPORTED_GATEWAYS
+                if candidate != gateway and bool((configured.get(candidate) or {}).get('enabled'))
+            ]
+            fallback_rows.append([InlineKeyboardButton('⬅ Back', callback_data='c_payment_back')])
+            await self.safe_query_message(
+                q, "⚠️ Payment Not Available",
+                InlineKeyboardMarkup(fallback_rows),
+            )
         return True
         await self.safe_query_message(q, f"💳 {gateway.title()} Secure Payment\n\nPlan: {plan['name']}\nAmount: {format_currency(currency, plan['price'])}\nTransaction: {tx['transaction_id']}\n\nPayment verify hote hi subscription automatically activate hogi.", InlineKeyboardMarkup([[InlineKeyboardButton('💳 Pay Now', url=checkout.get('checkout_url'))], [InlineKeyboardButton('⬅ Back', callback_data='c_payment_back')]]))
         return True
