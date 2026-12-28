@@ -1,5 +1,7 @@
 import asyncio
 import html
+import hashlib
+import hmac
 import json
 import os
 import platform
@@ -217,6 +219,66 @@ def payment_return(transaction_id):
         + (f"<script>let n=0;const poll=async()=>{{if(n++>=24)return;try{{const r=await fetch('/payment/payu/check/{html.escape(str(transaction_id))}');const d=await r.json();if(d.verified){{document.getElementById('payment-status').textContent='Payment verified. Please return to Telegram for your subscription link.';return;}}}}catch(e){{}}setTimeout(poll,5000);}};setTimeout(poll,3000);</script>" if tx and tx.get("gateway") == "payu" and not verified else "")
         + "</body></html>"
     )
+
+
+
+
+@app.route("/webhooks/gram/<scope>/<int:owner_id>", methods=["POST"])
+def gram_webhook(scope, owner_id):
+    """Authenticate Gram events, then verify the order server-to-server before fulfillment."""
+    if scope not in {"owner", "seller"}:
+        return "invalid scope", 404
+    raw_body = request.get_data(cache=True)
+    timestamp = request.headers.get("X-Gram-Timestamp", "")
+    signature = request.headers.get("X-Gram-Signature", "")
+    try:
+        ts = int(timestamp)
+    except (TypeError, ValueError):
+        return "invalid timestamp", 401
+    if abs(time.time() - ts) > 300:
+        return "stale webhook", 401
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except Exception:
+        return "invalid json", 400
+    try:
+        from database.payment_gateways import get_gateway_config, get_transaction_by_gateway_order
+        cfg = _run(get_gateway_config(scope, owner_id, decrypt=True))
+        gram = (cfg.get("gateways") or {}).get("gram") or {}
+        secret = str(gram.get("webhook_secret") or "").strip()
+        if not secret:
+            return "webhook secret not configured", 401
+        expected = "sha256=" + hmac.new(secret.encode(), timestamp.encode() + b"." + raw_body, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, signature):
+            return "bad signature", 401
+        event = str(payload.get("event") or request.headers.get("X-Gram-Event") or "")
+        order_id = str(payload.get("order_id") or "").strip()
+        from database.payment_gateways import mark_valid_webhook_received, update_gateway_transaction
+        _run(mark_valid_webhook_received(scope, owner_id, "gram"))
+        if event == "test":
+            return "ok", 200
+        if event == "payment.expired":
+            # The QR countdown worker owns expiry UI and performs the one-time
+            # final API fallback exactly at the local QR deadline.
+            return "ok", 200
+        if event != "payment.success" or not order_id:
+            return "ignored", 200
+        tx = _run(get_transaction_by_gateway_order("gram", order_id))
+        if not tx or tx.get("scope") != scope or int(tx.get("owner_id") or 0) != int(owner_id):
+            return "unknown order", 404
+        expected_amount = tx.get("gram_amount") or tx.get("amount")
+        try:
+            if abs(float(payload.get("amount") or 0) - float(expected_amount or 0)) > 0.01:
+                return "amount mismatch", 400
+        except (TypeError, ValueError):
+            return "amount mismatch", 400
+        from services.payment_gateways import verify_and_fulfill_gram_status
+        _run(verify_and_fulfill_gram_status(tx["transaction_id"]), timeout=60)
+        return "ok", 200
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).exception("Gram webhook processing failed (%s)", type(exc).__name__)
+        return "temporary error", 500
 
 
 @app.route("/payment/payu/check/<transaction_id>", methods=["GET"])
