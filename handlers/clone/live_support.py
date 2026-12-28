@@ -1,6 +1,8 @@
 """Focused clone-bot feature mixin; behavior preserved from services.bot_manager."""
 
 from handlers.common.clone_context import *
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+import html
 from handlers.clone.manual_payment_ui import render_clone_manual_payment_editor
 from handlers.clone.admin.live_support import _live_support_parse_buttons
 from uuid import uuid4
@@ -302,6 +304,38 @@ class CloneLiveSupportMixin:
             if context.user_data.get("wait_qr"):
                 await update.effective_message.reply_text("🖼 Please send the QR image or video file, or use Back to cancel.")
                 return
+            if context.user_data.get("wait_pg_gram_webhook_secret"):
+                try:
+                    if not text:
+                        raise ValueError("Webhook Secret cannot be empty")
+                    await save_gateway_config("seller", owner, "gram", {
+                        "webhook_secret": text,
+                        "webhook_enabled": True,
+                    })
+                    context.user_data.clear()
+                    cfg = await get_gateway_config("seller", owner, decrypt=True)
+                    g = (cfg.get("gateways") or {}).get("gram", {})
+                    webhook_url = f"{PUBLIC_BASE_URL.rstrip('/')}/webhooks/gram/seller/{int(owner)}" if PUBLIC_BASE_URL else "PUBLIC_BASE_URL is not configured"
+                    url_is_valid = bool(PUBLIC_BASE_URL)
+                    url_display = (
+                        f'<a href="{html.escape(webhook_url, quote=True)}">{html.escape(webhook_url)}</a>'
+                        if url_is_valid else html.escape(webhook_url)
+                    )
+                    reply_markup = InlineKeyboardMarkup([
+                        [InlineKeyboardButton("⬅ Back", callback_data="a_pg_view_gram")]
+                    ])
+                    await update.effective_message.reply_text(
+                        "✅ Gram Webhook configured successfully.\n\n"
+                        f"Webhook URL:\n{url_display}\n\n"
+                        "Regular API polling is disabled for new Gram payments. "
+                        "One final API verification runs at QR expiry.",
+                        reply_markup=reply_markup,
+                        parse_mode="HTML",
+                        disable_web_page_preview=True,
+                    )
+                except Exception as exc:
+                    await update.effective_message.reply_text(f"❌ {exc}")
+                return
             if context.user_data.get("wait_pg_webhook_secret"):
                 try:
                     if not text:
@@ -326,6 +360,8 @@ class CloneLiveSupportMixin:
                         payload={"client_id":values[0],"client_secret":values[1]}
                     elif gateway=="payu" and len(values)==3:
                         payload={"client_id":values[0],"client_secret":values[1],"merchant_id":values[2]}
+                    elif gateway=="gram" and len(values)==1:
+                        payload={"api_key":values[0]}
                     elif gateway=="phonepe" and len(values)==5:
                         payload={"client_id":values[0],"client_version":values[1],"client_secret":values[2],"webhook_username":values[3],"webhook_password":values[4]}
                     elif gateway=="paytm" and len(values)==3:
